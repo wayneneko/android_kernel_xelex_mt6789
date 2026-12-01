@@ -389,6 +389,15 @@ struct synaptics_rmi4_data {
 		KEY_MODE_AXIS_X,
 		KEY_MODE_AXIS_Y,
 	} key_mode_locked_axis;
+
+	/* touch mode swipe gate (suppresses stationary keycap taps) */
+	bool touch_mode_tracking;
+	bool touch_mode_sliding;
+	unsigned char touch_mode_first_finger;
+	int touch_mode_anchor_x;
+	int touch_mode_anchor_y;
+	int touch_mode_last_x;
+	int touch_mode_last_y;
 };
 
 struct synaptics_dsx_bus_access {
