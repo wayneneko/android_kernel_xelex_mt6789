@@ -58,6 +58,14 @@
 #define KEY_MODE_DEFAULT_X_THRESHOLD	450
 #define KEY_MODE_DEFAULT_Y_THRESHOLD	250
 
+#define TOUCH_MODE_SLIDE_X_THRESHOLD	140
+#define TOUCH_MODE_SLIDE_Y_THRESHOLD	95
+#define TOUCH_MODE_JUMP_X_THRESHOLD	900
+#define TOUCH_MODE_JUMP_Y_THRESHOLD	450
+#define TOUCH_MODE_SAFE_X_INSET		200
+#define TOUCH_MODE_SAFE_Y_TOP_INSET	100
+#define TOUCH_MODE_SAFE_Y_BOTTOM_INSET	186
+
 #define STATUS_NO_ERROR 0x00
 #define STATUS_RESET_OCCURRED 0x01
 #define STATUS_INVALID_CONFIG 0x02
@@ -101,6 +109,11 @@ static ssize_t synaptics_rmi4_suspend_store(struct device *dev,
 
 static void synaptics_rmi4_key_mode_report(struct synaptics_rmi4_data *rmi4_data,
 		unsigned char finger, int x, int y, bool down);
+static void synaptics_rmi4_touch_mode_release_locked(
+		struct synaptics_rmi4_data *rmi4_data);
+static void synaptics_rmi4_touch_mode_report(struct synaptics_rmi4_data *rmi4_data,
+		unsigned char finger, int x, int y, int major, int minor, int z,
+		bool down);
 
 static ssize_t synaptics_rmi4_key_mode_enable_show(struct device *dev,
 		struct device_attribute *attr, char *buf);
@@ -542,12 +555,16 @@ static ssize_t synaptics_rmi4_key_mode_enable_store(struct device *dev,
 	if (input != 0 && input != 1)
 		return -EINVAL;
 
-	if (!rmi4_data->key_mode_enable && input)
+	mutex_lock(&rmi4_data->rmi4_report_mutex);
+	if (!rmi4_data->key_mode_enable && input) {
+		synaptics_rmi4_touch_mode_release_locked(rmi4_data);
 		synaptics_rmi4_key_mode_reset(rmi4_data);
-	else if (rmi4_data->key_mode_enable && !input)
+	} else if (rmi4_data->key_mode_enable && !input) {
 		synaptics_rmi4_key_mode_reset(rmi4_data);
-
+		synaptics_rmi4_touch_mode_release_locked(rmi4_data);
+	}
 	rmi4_data->key_mode_enable = input ? true : false;
+	mutex_unlock(&rmi4_data->rmi4_report_mutex);
 
 	return count;
 }
@@ -698,11 +715,11 @@ static int synaptics_rmi4_f11_abs_report(struct synaptics_rmi4_data *rmi4_data,
 			continue;
 		}
 
-		input_mt_slot(rmi4_data->input_dev, finger);
-		input_mt_report_slot_state(rmi4_data->input_dev,
-				MT_TOOL_FINGER, finger_status != 0);
-
 		if (finger_status) {
+			int report_major = 0;
+			int report_minor = 0;
+			int report_z = 0;
+
 			data_offset = data_addr +
 					num_of_finger_status_regs +
 					(finger * sizeof(data.data));
@@ -719,6 +736,7 @@ static int synaptics_rmi4_f11_abs_report(struct synaptics_rmi4_data *rmi4_data,
 			y = (data.y_position_11_4 << 4) | data.y_position_3_0;
 #ifdef REPORT_2D_Z
 			z = data.z;
+			report_z = z;
 #endif
 #ifdef REPORT_2D_W
 			wx = data.wx;
@@ -740,60 +758,31 @@ static int synaptics_rmi4_f11_abs_report(struct synaptics_rmi4_data *rmi4_data,
 				x = rmi4_data->sensor_max_x - x;
 			if (rmi4_data->hw_if->board_data->y_flip)
 				y = rmi4_data->sensor_max_y - y;
-			input_report_abs(rmi4_data->input_dev,
-					ABS_MT_POSITION_X, x);
-			input_report_abs(rmi4_data->input_dev,
-					ABS_MT_POSITION_Y, y);
 #ifdef REPORT_2D_W
-			input_report_abs(rmi4_data->input_dev,
-					ABS_MT_TOUCH_MAJOR, max(wx, wy));
-			input_report_abs(rmi4_data->input_dev,
-					ABS_MT_TOUCH_MINOR, min(wx, wy));
+			report_major = max(wx, wy);
+			report_minor = min(wx, wy);
 #endif
-#ifdef REPORT_2D_Z
-			/* report 0xf9 (MAX_Z-6) for edge and 0x00 - 0xf6 (MAX_Z-9) for the reset */
-			input_report_abs(rmi4_data->input_dev,
-					ABS_MT_PRESSURE, z);
-#endif
-
-			input_report_key(rmi4_data->input_dev,
-					BTN_TOUCH, 1);
-
-			input_sync(rmi4_data->input_dev);
-
+			if (finger == 0) {
+				synaptics_rmi4_touch_mode_report(rmi4_data,
+						0, x, y, report_major,
+						report_minor, report_z, true);
+			}
 			touch_count++;
+		} else if (finger == 0) {
+			synaptics_rmi4_touch_mode_report(rmi4_data,
+					0, 0, 0, 0, 0, 0, false);
 		}
 	}
 
 	if (!rmi4_data->key_mode_enable && touch_count == 0) {
-		input_report_key(rmi4_data->input_dev,
-				BTN_TOUCH, 0);
-
+		synaptics_rmi4_touch_mode_release_locked(rmi4_data);
 		dev_dbg(rmi4_data->pdev->dev.parent, "%s: Touch UP\n", __func__);
-		input_sync(rmi4_data->input_dev);
 	}
 
 
 	mutex_unlock(&(rmi4_data->rmi4_report_mutex));
 
 	return touch_count;
-}
-
-
-static int synaptics_rmi4_cancel_touch(
-	struct synaptics_rmi4_data *rmi4_data,
-	unsigned char   finger)
-{
-
-	input_mt_slot(rmi4_data->input_dev, finger);
-	input_mt_report_slot_state(rmi4_data->input_dev,
-					MT_TOOL_FINGER, 1);
-#ifdef REPORT_2D_Z
-	/* report 0xfd for cancel */
-	input_report_abs(rmi4_data->input_dev, ABS_MT_PRESSURE, MAX_Z-2);
-#endif
-	input_sync(rmi4_data->input_dev);
-	return 0;
 }
 
 static void synaptics_rmi4_key_mode_reset(struct synaptics_rmi4_data *rmi4_data)
@@ -803,6 +792,165 @@ static void synaptics_rmi4_key_mode_reset(struct synaptics_rmi4_data *rmi4_data)
 	rmi4_data->key_mode_anchor_x = 0;
 	rmi4_data->key_mode_anchor_y = 0;
 	rmi4_data->key_mode_locked_axis = KEY_MODE_AXIS_NONE;
+}
+
+static void synaptics_rmi4_touch_mode_reset(struct synaptics_rmi4_data *rmi4_data)
+{
+	rmi4_data->touch_mode_tracking = false;
+	rmi4_data->touch_mode_sliding = false;
+	rmi4_data->touch_mode_first_finger = 0;
+	rmi4_data->touch_mode_anchor_x = 0;
+	rmi4_data->touch_mode_anchor_y = 0;
+	rmi4_data->touch_mode_last_x = 0;
+	rmi4_data->touch_mode_last_y = 0;
+}
+
+static void synaptics_rmi4_touch_mode_release_locked(
+		struct synaptics_rmi4_data *rmi4_data)
+{
+	if (rmi4_data->touch_mode_sliding) {
+		input_mt_slot(rmi4_data->input_dev, 0);
+		input_mt_report_slot_state(rmi4_data->input_dev,
+				MT_TOOL_FINGER, 0);
+		input_report_key(rmi4_data->input_dev, BTN_TOUCH, 0);
+		if (!rmi4_data->hw_if->board_data->touchpad)
+			input_report_key(rmi4_data->input_dev,
+					BTN_TOOL_FINGER, 0);
+		input_sync(rmi4_data->input_dev);
+	}
+	synaptics_rmi4_touch_mode_reset(rmi4_data);
+}
+
+static void synaptics_rmi4_touch_mode_map_coords(
+		struct synaptics_rmi4_data *rmi4_data,
+		int raw_x, int raw_y, int *out_x, int *out_y)
+{
+	int max_x = rmi4_data->sensor_max_x;
+	int max_y = rmi4_data->sensor_max_y;
+	int span_x;
+	int span_y;
+
+	if (raw_x < 0)
+		raw_x = 0;
+	else if (max_x > 0 && raw_x > max_x)
+		raw_x = max_x;
+
+	if (raw_y < 0)
+		raw_y = 0;
+	else if (max_y > 0 && raw_y > max_y)
+		raw_y = max_y;
+
+	if (max_x > TOUCH_MODE_SAFE_X_INSET * 2) {
+		span_x = max_x - TOUCH_MODE_SAFE_X_INSET * 2;
+		*out_x = TOUCH_MODE_SAFE_X_INSET + (raw_x * span_x) / max_x;
+	} else {
+		*out_x = raw_x;
+	}
+
+	if (max_y > TOUCH_MODE_SAFE_Y_TOP_INSET +
+			TOUCH_MODE_SAFE_Y_BOTTOM_INSET) {
+		span_y = max_y - TOUCH_MODE_SAFE_Y_TOP_INSET -
+				TOUCH_MODE_SAFE_Y_BOTTOM_INSET;
+		*out_y = TOUCH_MODE_SAFE_Y_TOP_INSET + (raw_y * span_y) / max_y;
+	} else {
+		*out_y = raw_y;
+	}
+}
+
+static void synaptics_rmi4_touch_mode_emit_frame(
+		struct synaptics_rmi4_data *rmi4_data,
+		int raw_x, int raw_y, int major, int minor, int z)
+{
+	int mapped_x;
+	int mapped_y;
+
+	synaptics_rmi4_touch_mode_map_coords(rmi4_data, raw_x, raw_y,
+			&mapped_x, &mapped_y);
+	input_mt_slot(rmi4_data->input_dev, 0);
+	input_mt_report_slot_state(rmi4_data->input_dev, MT_TOOL_FINGER, 1);
+	input_report_abs(rmi4_data->input_dev, ABS_MT_POSITION_X, mapped_x);
+	input_report_abs(rmi4_data->input_dev, ABS_MT_POSITION_Y, mapped_y);
+#ifdef REPORT_2D_W
+	input_report_abs(rmi4_data->input_dev, ABS_MT_TOUCH_MAJOR, major);
+	input_report_abs(rmi4_data->input_dev, ABS_MT_TOUCH_MINOR, minor);
+#endif
+#ifdef REPORT_2D_Z
+	input_report_abs(rmi4_data->input_dev, ABS_MT_PRESSURE, z);
+#endif
+	input_report_key(rmi4_data->input_dev, BTN_TOUCH, 1);
+	if (!rmi4_data->hw_if->board_data->touchpad)
+		input_report_key(rmi4_data->input_dev, BTN_TOOL_FINGER, 1);
+	input_sync(rmi4_data->input_dev);
+}
+
+static void synaptics_rmi4_touch_mode_report(
+		struct synaptics_rmi4_data *rmi4_data,
+		unsigned char finger, int x, int y, int major, int minor, int z,
+		bool down)
+{
+	int dx;
+	int dy;
+
+	if (rmi4_data->key_mode_enable)
+		return;
+
+	if (!down) {
+		if (rmi4_data->touch_mode_tracking &&
+				rmi4_data->touch_mode_first_finger == finger)
+			synaptics_rmi4_touch_mode_release_locked(rmi4_data);
+		return;
+	}
+
+	if (!rmi4_data->touch_mode_tracking) {
+		rmi4_data->touch_mode_tracking = true;
+		rmi4_data->touch_mode_sliding = false;
+		rmi4_data->touch_mode_first_finger = finger;
+		rmi4_data->touch_mode_anchor_x = x;
+		rmi4_data->touch_mode_anchor_y = y;
+		rmi4_data->touch_mode_last_x = x;
+		rmi4_data->touch_mode_last_y = y;
+		return;
+	}
+
+	if (rmi4_data->touch_mode_first_finger != finger)
+		return;
+
+	/*
+	 * During two-thumb typing on physical keys, F12 slot 0 can jump from
+	 * one thumb to the other when the first thumb releases. Treat a large
+	 * single-frame jump as a new stationary contact rather than a swipe.
+	 */
+	if (abs(x - rmi4_data->touch_mode_last_x) > TOUCH_MODE_JUMP_X_THRESHOLD ||
+			abs(y - rmi4_data->touch_mode_last_y) >
+					TOUCH_MODE_JUMP_Y_THRESHOLD) {
+		synaptics_rmi4_touch_mode_release_locked(rmi4_data);
+		rmi4_data->touch_mode_tracking = true;
+		rmi4_data->touch_mode_first_finger = finger;
+		rmi4_data->touch_mode_anchor_x = x;
+		rmi4_data->touch_mode_anchor_y = y;
+		rmi4_data->touch_mode_last_x = x;
+		rmi4_data->touch_mode_last_y = y;
+		return;
+	}
+
+	rmi4_data->touch_mode_last_x = x;
+	rmi4_data->touch_mode_last_y = y;
+
+	if (!rmi4_data->touch_mode_sliding) {
+		dx = x - rmi4_data->touch_mode_anchor_x;
+		dy = y - rmi4_data->touch_mode_anchor_y;
+		if (abs(dx) < TOUCH_MODE_SLIDE_X_THRESHOLD &&
+				abs(dy) < TOUCH_MODE_SLIDE_Y_THRESHOLD)
+			return;
+
+		rmi4_data->touch_mode_sliding = true;
+		synaptics_rmi4_touch_mode_emit_frame(rmi4_data,
+				rmi4_data->touch_mode_anchor_x,
+				rmi4_data->touch_mode_anchor_y,
+				major, minor, z);
+	}
+
+	synaptics_rmi4_touch_mode_emit_frame(rmi4_data, x, y, major, minor, z);
 }
 
 static void synaptics_rmi4_key_mode_report_key(struct synaptics_rmi4_data *rmi4_data,
@@ -1062,47 +1210,36 @@ static int synaptics_rmi4_f12_abs_report(struct synaptics_rmi4_data *rmi4_data,
 				break;
 			}
 
-			input_mt_slot(rmi4_data->input_dev, finger);
-			input_mt_report_slot_state(rmi4_data->input_dev,
-					MT_TOOL_FINGER, 1);
+			{
+				int report_major = 0;
+				int report_minor = 0;
+				int report_z = 0;
 
 #ifdef REPORT_2D_Z
-			z = finger_data->z;
+				z = finger_data->z;
+				report_z = z;
 #endif
 #ifdef REPORT_2D_W
-			wx = finger_data->wx;
-			wy = finger_data->wy;
+				wx = finger_data->wx;
+				wy = finger_data->wy;
+				if (rmi4_data->hw_if->board_data->swap_axes) {
+					temp = wx;
+					wx = wy;
+					wy = temp;
+				}
+				report_major = max(wx, wy);
+				report_minor = min(wx, wy);
+				dev_dbg(rmi4_data->pdev->dev.parent, "%s: finger=%d x=%d y=%d ma=%d mi=%d\n",
+						__func__, finger, x, y, report_major, report_minor);
 #endif
-
-#ifdef REPORT_2D_W
-			if (rmi4_data->hw_if->board_data->swap_axes) {
-				temp = wx;
-				wx = wy;
-				wy = temp;
+				if (finger == 0) {
+					synaptics_rmi4_touch_mode_report(
+							rmi4_data, 0, x, y,
+							report_major,
+							report_minor,
+							report_z, true);
+				}
 			}
-#endif
-
-			dev_dbg(rmi4_data->pdev->dev.parent, "%s: finger=%d x=%d y=%d ma=%d mi=%d\n",
-					__func__, finger, x, y, max(wx, wy), min(wx, wy));
-			input_report_abs(rmi4_data->input_dev,
-					ABS_MT_POSITION_X, x);
-			input_report_abs(rmi4_data->input_dev,
-					ABS_MT_POSITION_Y, y);
-#ifdef REPORT_2D_W
-			input_report_abs(rmi4_data->input_dev,
-					ABS_MT_TOUCH_MAJOR, max(wx, wy));
-			input_report_abs(rmi4_data->input_dev,
-					ABS_MT_TOUCH_MINOR, min(wx, wy));
-#endif
-#ifdef REPORT_2D_Z
-			input_report_abs(rmi4_data->input_dev,
-					ABS_MT_PRESSURE, z);
-#endif
-
-			input_report_key(rmi4_data->input_dev,
-					BTN_TOUCH, 1);
-
-			input_sync(rmi4_data->input_dev);
 
 			touch_count++;
 			break;
@@ -1112,7 +1249,7 @@ static int synaptics_rmi4_f12_abs_report(struct synaptics_rmi4_data *rmi4_data,
 				touch_count++;
 				break;
 			}
-			synaptics_rmi4_cancel_touch(rmi4_data, finger);
+			synaptics_rmi4_touch_mode_release_locked(rmi4_data);
 			touch_count++;
 			rmi4_data->ignore_touch = true;
 			dev_info(rmi4_data->pdev->dev.parent,
@@ -1126,11 +1263,10 @@ static int synaptics_rmi4_f12_abs_report(struct synaptics_rmi4_data *rmi4_data,
 				}
 				break;
 			}
-			input_mt_slot(rmi4_data->input_dev, finger);
-			input_report_key(rmi4_data->input_dev,
-					BTN_TOUCH, 0);
-			input_mt_report_slot_state(rmi4_data->input_dev,
-					MT_TOOL_FINGER, 0);
+			if (finger == 0) {
+				synaptics_rmi4_touch_mode_report(rmi4_data,
+						0, 0, 0, 0, 0, 0, false);
+			}
 			dev_dbg(rmi4_data->pdev->dev.parent,
 				"%s: Finger release f=%d, I=%d,S=%d\n",
 				__func__, fingers_to_process, finger, finger_status);
@@ -1139,13 +1275,8 @@ static int synaptics_rmi4_f12_abs_report(struct synaptics_rmi4_data *rmi4_data,
 	}
 
 	if (!rmi4_data->key_mode_enable && touch_count == 0) {
-		input_report_key(rmi4_data->input_dev,
-				BTN_TOUCH, 0);
-		input_report_key(rmi4_data->input_dev,
-				BTN_TOOL_FINGER, 0);
-
+		synaptics_rmi4_touch_mode_release_locked(rmi4_data);
 		dev_dbg(rmi4_data->pdev->dev.parent, "%s: Touch UP\n", __func__);
-		input_sync(rmi4_data->input_dev);
 	}
 
 
@@ -2658,23 +2789,12 @@ exit:
 
 static int synaptics_rmi4_free_fingers(struct synaptics_rmi4_data *rmi4_data)
 {
-	unsigned char ii;
-
 	mutex_lock(&(rmi4_data->rmi4_report_mutex));
 
-	if (!rmi4_data->key_mode_enable) {
-		for (ii = 0; ii < rmi4_data->num_of_fingers; ii++) {
-			input_mt_slot(rmi4_data->input_dev, ii);
-			input_mt_report_slot_state(rmi4_data->input_dev,
-					MT_TOOL_FINGER, 0);
-		}
-
-		input_report_key(rmi4_data->input_dev,
-				BTN_TOUCH, 0);
-		input_report_key(rmi4_data->input_dev,
-				BTN_TOOL_FINGER, 0);
-		input_sync(rmi4_data->input_dev);
-	}
+	if (!rmi4_data->key_mode_enable)
+		synaptics_rmi4_touch_mode_release_locked(rmi4_data);
+	else
+		synaptics_rmi4_touch_mode_reset(rmi4_data);
 
 	mutex_unlock(&(rmi4_data->rmi4_report_mutex));
 
@@ -2945,6 +3065,7 @@ static int synaptics_rmi4_probe(struct platform_device *pdev)
 	rmi4_data->key_y_threshold = KEY_MODE_DEFAULT_Y_THRESHOLD;
 	rmi4_data->key_mode_tracking = false;
 	rmi4_data->key_mode_locked_axis = KEY_MODE_AXIS_NONE;
+	synaptics_rmi4_touch_mode_reset(rmi4_data);
 
 	rmi4_data->reset_device = synaptics_rmi4_reset_device;
 	rmi4_data->irq_enable = synaptics_rmi4_irq_enable;
