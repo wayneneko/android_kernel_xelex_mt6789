@@ -3,6 +3,8 @@
 #ifndef _AW95016_H_
 #define _AW95016_H_
 
+#include <linux/spinlock.h>
+
 #define AW95016_ID 0x80
 #define AW95016_KEY_PORT_MAX (0x10) /* 16 */
 #define AW95016_INT_MASK (0xFFFF)
@@ -40,6 +42,8 @@ struct aw95016 {
 	struct device *dev;
 	int irq_gpio;
 	int irq_num;
+	spinlock_t irq_lock;
+	bool irq_disabled;
 	int rst_gpio;
 	struct regulator *power_supply;
 	unsigned char chipid;

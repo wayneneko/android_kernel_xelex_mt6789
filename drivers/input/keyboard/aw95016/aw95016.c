@@ -41,7 +41,7 @@
 #include <stddef.h>
 #include "aw95016.h"
 
-#define HRTIMER_FRAME	20
+#define HRTIMER_FRAME	100
 #define AW95016_DRIVER_VERSION	"V0.1.0"
 
 static KEY_STATE key_map[] = {
@@ -527,17 +527,41 @@ static int aw95016_parse_dt_for_key(struct aw95016_key *p_key_data, struct devic
 	return 0;
 }
 
+static void aw95016_irq_disable(struct aw95016 *aw95016)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&aw95016->irq_lock, flags);
+	if (!aw95016->irq_disabled) {
+		disable_irq_nosync(aw95016->irq_num);
+		aw95016->irq_disabled = true;
+	}
+	spin_unlock_irqrestore(&aw95016->irq_lock, flags);
+}
+
+static void aw95016_irq_enable(struct aw95016 *aw95016)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&aw95016->irq_lock, flags);
+	if (aw95016->irq_disabled) {
+		enable_irq(aw95016->irq_num);
+		aw95016->irq_disabled = false;
+	}
+	spin_unlock_irqrestore(&aw95016->irq_lock, flags);
+}
+
 irqreturn_t aw95016_irq_func(int irq, void *key_data)
 {
 	struct aw95016_key *p_key_data = (struct aw95016_key *)key_data;
 	struct aw95016 *aw95016 = p_key_data->priv;
 
-	disable_irq_nosync(p_key_data->priv->irq_num);
+	aw95016_irq_disable(aw95016);
 	/* disable aw95016 input interrupt */
 	aw95016_enbale_interrupt_by_mask(aw95016, p_key_data->input_port_mask, 0);
 	aw95016_clear_interrupt(aw95016);
 	schedule_delayed_work(&p_key_data->int_work, msecs_to_jiffies(p_key_data->debounce_delay));
-	return 0;
+	return IRQ_HANDLED;
 }
 
 static int aw95016_irq_register(struct aw95016 *aw95016)
@@ -594,6 +618,8 @@ static int aw95016_input_dev_register(struct aw95016 *aw95016)
 		return ret;
 	}
 	p_key_data->input->name = "P26-keyboard";
+	p_key_data->input->phys = "aw95016/input0";
+	p_key_data->input->id.bustype = BUS_I2C;
 	p_key_data->input->dev.parent = aw95016->dev;
 	p_key_data->keymap_len = sizeof(key_map) / sizeof(KEY_STATE);
 	p_key_data->keymap = (KEY_STATE *)&key_map;
@@ -653,9 +679,9 @@ static void aw95016_key_work(struct work_struct *work)
 /*	if wake_up_enable set to 0,the key fuction will be banned in suspend mode.*/
 
 	if ((!p_key_data->wake_up_enable) && (!aw95016->screen_state)) {
-		enable_irq(aw95016->irq_num);
 		aw95016_enbale_interrupt_by_mask(aw95016, p_key_data->input_port_mask, 1);
 		aw95016_clear_interrupt(aw95016);
+		aw95016_irq_enable(aw95016);
 		return;
 	}
 
@@ -713,19 +739,17 @@ static void aw95016_key_work(struct work_struct *work)
 			p_key_data->output_port_nums * sizeof(unsigned int))) {
 			aw95016_set_port_direction_by_mask(aw95016, p_key_data->output_port_mask, 1); /* set output mode */
 			aw95016_set_port_output_state_by_mask(aw95016, p_key_data->output_port_mask, 0);/* set output low */
-			aw95016_clear_interrupt(aw95016); /* clear inputerrupt */
-			enable_irq(aw95016->irq_num);
 			aw95016_enbale_interrupt_by_mask(aw95016, p_key_data->input_port_mask, 1);/* enable input interrupt */
 			retry_state = aw95016_get_port_input_state(aw95016);
 			if ((retry_state & p_key_data->input_port_mask) != p_key_data->input_port_mask) {
-				disable_irq_nosync(aw95016->irq_num);
 				aw95016_enbale_interrupt_by_mask(aw95016, p_key_data->input_port_mask, 0);
 			} else {
+				aw95016_irq_enable(aw95016);
 				AW_DEBUG("%s enter, all key release.\n", __func__);
 				return;
 			}
 		}
-		hrtimer_start(&p_key_data->key_timer, ktime_set(0, (1000 / HRTIMER_FRAME) * 1000), HRTIMER_MODE_REL);
+		hrtimer_start(&p_key_data->key_timer, ms_to_ktime(1000 / HRTIMER_FRAME), HRTIMER_MODE_REL);
 	}
 
 	if (aw95016->single_key_enable) {
@@ -754,10 +778,10 @@ static void aw95016_key_work(struct work_struct *work)
 		}
 
 		p_key_data->old_input_state = p_key_data->new_input_state;
-		aw95016_clear_interrupt(aw95016);
-		enable_irq(aw95016->irq_num);
 		/* enable input interrupt */
 		aw95016_enbale_interrupt_by_mask(aw95016, p_key_data->input_port_mask, 1);
+		aw95016_clear_interrupt(aw95016);
+		aw95016_irq_enable(aw95016);
 		return;
 	}
 }
@@ -784,7 +808,7 @@ static void aw95016_key_chip_init(struct aw95016_key *p_key_data)
 	unsigned int all_mask = 0;
 	struct aw95016 *aw95016 = p_key_data->priv;
 
-	disable_irq_nosync(p_key_data->priv->irq_num);
+	aw95016_irq_disable(aw95016);
 	aw95016_enbale_interrupt_by_mask(aw95016, AW95016_INT_MASK, 0); /* disale p0 p1 interrupt */
 	all_mask = p_key_data->input_port_mask | p_key_data->output_port_mask;
 	//aw95016_set_port_mode_by_mask(aw95016, all_mask, 1); /*AW95016 默认就是gpio模式 */
@@ -797,7 +821,7 @@ static void aw95016_key_chip_init(struct aw95016_key *p_key_data)
 	aw95016_enbale_interrupt_by_mask(aw95016, p_key_data->input_port_mask, 1); /* enable input interrupt */
 	/* clear inputerrupt */
 	aw95016_clear_interrupt(aw95016);
-	enable_irq(p_key_data->priv->irq_num);
+	aw95016_irq_enable(aw95016);
 }
 
 static void aw95016_key_free_all_resource(struct aw95016 *aw95016)
@@ -818,7 +842,7 @@ static void aw95016_single_key_chip_init(struct aw95016_key *p_key_data)
 	unsigned int all_mask = 0;
 	struct aw95016 *aw95016 = p_key_data->priv;
 
-	disable_irq_nosync(p_key_data->priv->irq_num);
+	aw95016_irq_disable(aw95016);
 	aw95016_enbale_interrupt_by_mask(aw95016, AW95016_INT_MASK, 0); /* disale p0 p1 interrupt */
 	all_mask = p_key_data->input_port_mask;
 	p_key_data->old_input_state = p_key_data->input_port_mask;
@@ -829,7 +853,7 @@ static void aw95016_single_key_chip_init(struct aw95016_key *p_key_data)
 	aw95016_enbale_interrupt_by_mask(aw95016, p_key_data->input_port_mask, 1);/* enable input interrupt */
 	/* clear inputerrupt */
 	aw95016_clear_interrupt(aw95016);
-	enable_irq(p_key_data->priv->irq_num);
+	aw95016_irq_enable(aw95016);
 }
 
 static int aw95016_key_feature_init(struct aw95016 *aw95016)
@@ -1146,6 +1170,8 @@ static int aw95016_key_i2c_probe(struct i2c_client *client, const struct i2c_dev
 
 	aw95016->dev = &client->dev;
 	aw95016->client = client;
+	spin_lock_init(&aw95016->irq_lock);
+	aw95016->irq_disabled = false;
 	i2c_set_clientdata(client, aw95016);
 
 	ret = aw95016_reset(aw95016);
@@ -1226,6 +1252,7 @@ static int aw95016_suspend(struct device *dev)
 {
 	struct aw95016 *aw95016 = dev_get_drvdata(dev);
 	struct aw95016_key *p_key_data = aw95016->key_data;
+	int i = 0;
 
 	aw95016->screen_state = false;
 
@@ -1233,9 +1260,18 @@ static int aw95016_suspend(struct device *dev)
 		AW_DEBUG("%s p_key_data is null\n", __func__);
 		return -ENOMEM;
 	}
-	//aw95016_key_chip_init(p_key_data);
-	
+
 	if (!p_key_data->wake_up_enable) {
+		aw95016_irq_disable(aw95016);
+		cancel_delayed_work_sync(&p_key_data->int_work);
+		hrtimer_cancel(&p_key_data->key_timer);
+		cancel_work_sync(&p_key_data->key_work);
+		if (p_key_data->input) {
+			for (i = 0; i < p_key_data->keymap_len; i++)
+				input_report_key(p_key_data->input,
+						 p_key_data->keymap[i].key_code, 0);
+			input_sync(p_key_data->input);
+		}
 		if (gpio_is_valid(aw95016->rst_gpio)) {
 			gpio_set_value(aw95016->rst_gpio, 0);
 		}
