@@ -118,6 +118,8 @@
 #define F12_SWIPE_WAKEUP	(1 << 0)
 #define F12_DOUBLE_TAP_WAKEUP	(1 << 1)
 
+#define KEY_BB10_SWIPE_WAKE	297
+
 #define SYNAPTICS_SWIPE_BUFFER_EVENT_COUNT             (20)
 #define SYNAPTICS_SWIPE_BUFFER_EVENT_SIZE               (4)
 
@@ -405,6 +407,30 @@ struct synaptics_rmi4_data {
 
 	/* One Euro Filter state for each finger to reduce touch jitter */
 	struct finger_filter_state finger_filter[F12_FINGERS_TO_SUPPORT];
+
+	bool swipe_wakeup_enable;
+	bool swipe_standby_active;
+	struct mutex standby_ctrl_mutex;
+	bool lp_gesture_active;
+	bool lp_handoff_hold;
+	bool lp_handoff_had_finger;
+	struct delayed_work lp_handoff_work;
+	bool irq_wake_enabled;
+	bool pwr_reg_disabled;
+	bool pm_suspended;
+	struct completion pm_resume_cmpl;
+
+	bool gesture_finger_down;
+	bool gesture_tracking;
+	bool gesture_invalid;
+	bool gesture_triggered;
+	bool gesture_wake_sent;
+	unsigned char gesture_slot;
+	int gesture_down_x;
+	int gesture_down_y;
+	int gesture_last_x;
+	int gesture_last_y;
+	unsigned long gesture_down_jiffies;
 };
 
 struct synaptics_dsx_bus_access {
