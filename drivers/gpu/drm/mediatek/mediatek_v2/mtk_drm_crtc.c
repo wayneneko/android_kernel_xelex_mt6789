@@ -1041,9 +1041,6 @@ int mtk_drm_setbacklight_grp(struct drm_crtc *crtc, unsigned int level)
 	return 0;
 }
 
-static void mtk_drm_crtc_wk_lock(struct drm_crtc *crtc, bool get,
-	const char *func, int line);
-
 int mtk_drm_aod_setbacklight(struct drm_crtc *crtc, unsigned int level)
 {
 
@@ -6818,7 +6815,7 @@ end:
 	DDP_PROFILE("[PROFILE] %s-\n", __func__);
 }
 
-static void mtk_drm_crtc_wk_lock(struct drm_crtc *crtc, bool get,
+void mtk_drm_crtc_wk_lock(struct drm_crtc *crtc, bool get,
 	const char *func, int line)
 {
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);

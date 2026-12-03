@@ -3977,6 +3977,84 @@ static void mtk_output_dsi_disable(struct mtk_dsi *dsi, struct cmdq_pkt *cmdq_ha
 	DDPINFO("%s-\n", __func__);
 }
 
+static int mtk_dsi_panel_dark_lp_wake(struct drm_panel *panel,
+				      panel_tch_dark_lp_init init_cb)
+{
+	struct mipi_dsi_device *dsi_dev;
+	struct mtk_dsi *dsi;
+	struct drm_crtc *crtc;
+	struct mtk_drm_crtc *mtk_crtc;
+	struct mtk_drm_private *priv;
+	int ret;
+
+	if (!panel || !panel->dev || !init_cb)
+		return -EINVAL;
+
+	dsi_dev = to_mipi_dsi_device(panel->dev);
+	if (!dsi_dev->host)
+		return -ENODEV;
+
+	dsi = host_to_dsi(dsi_dev->host);
+	if (dsi->is_slave || dsi->panel != panel)
+		return -ENODEV;
+
+	crtc = dsi->encoder.crtc ? dsi->encoder.crtc :
+		(dsi->ddp_comp.mtk_crtc ? &dsi->ddp_comp.mtk_crtc->base : NULL);
+	if (!crtc || !crtc->dev || !crtc->dev->dev_private)
+		return -ENODEV;
+
+	mtk_crtc = to_mtk_crtc(crtc);
+	priv = crtc->dev->dev_private;
+
+	mutex_lock(&priv->commit.lock);
+	flush_work(&priv->commit.work);
+	DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);
+
+	if (mtk_crtc->enabled || dsi->output_en) {
+		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
+		mutex_unlock(&priv->commit.lock);
+		return 0;
+	}
+
+	DDPMSG("%s +\n", __func__);
+	mtk_drm_crtc_wk_lock(crtc, 1, __func__, __LINE__);
+	mtk_drm_top_clk_prepare_enable(crtc->dev);
+
+	ret = mtk_preconfig_dsi_enable(dsi);
+	if (ret < 0) {
+		DDPPR_ERR("%s: preconfig dsi fail: %d\n", __func__, ret);
+		mtk_drm_top_clk_disable_unprepare(crtc->dev);
+		mtk_drm_crtc_wk_lock(crtc, 0, __func__, __LINE__);
+		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
+		mutex_unlock(&priv->commit.lock);
+		return ret;
+	}
+
+	ret = init_cb(panel);
+
+	mtk_dsi_reset_engine(dsi);
+	mtk_dsi_enter_ulps(dsi);
+	mtk_dsi_disable(dsi);
+	mtk_dsi_stop(dsi);
+	mtk_dsi_poweroff(dsi);
+	if (dsi->slave_dsi) {
+		mtk_dsi_reset_engine(dsi->slave_dsi);
+		mtk_dsi_enter_ulps(dsi->slave_dsi);
+		mtk_dsi_disable(dsi->slave_dsi);
+		mtk_dsi_stop(dsi->slave_dsi);
+		mtk_dsi_poweroff(dsi->slave_dsi);
+	}
+
+	mtk_drm_top_clk_disable_unprepare(crtc->dev);
+	mtk_drm_crtc_wk_lock(crtc, 0, __func__, __LINE__);
+	DDPMSG("%s - ret=%d\n", __func__, ret);
+
+	DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
+	mutex_unlock(&priv->commit.lock);
+
+	return ret;
+}
+
 static void mtk_dsi_encoder_destroy(struct drm_encoder *encoder)
 {
 	drm_encoder_cleanup(encoder);
@@ -9391,6 +9469,8 @@ static int mtk_dsi_bind(struct device *dev, struct device *master, void *data)
 		goto err_unregister;
 	}
 
+	mtk_panel_tch_dsi_dark_lp_wake_reg(mtk_dsi_panel_dark_lp_wake);
+
 	DDPINFO("%s-\n", __func__);
 	return 0;
 
@@ -9409,6 +9489,7 @@ static void mtk_dsi_unbind(struct device *dev, struct device *master,
 	if (dsi->is_slave)
 		return;
 
+	mtk_panel_tch_dsi_dark_lp_wake_reg(NULL);
 	mtk_dsi_destroy_conn_enc(dsi);
 	mipi_dsi_host_unregister(&dsi->host);
 	mtk_ddp_comp_unregister(drm, &dsi->ddp_comp);

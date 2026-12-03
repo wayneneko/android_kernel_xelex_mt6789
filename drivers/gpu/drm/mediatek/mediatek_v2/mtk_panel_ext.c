@@ -17,11 +17,15 @@
 struct _panel_rst_ctx {
 	struct drm_panel *panel;
 	panel_tch_rst rst_cb;
+	panel_tch_unprepared_rst unprepared_rst_cb;
+	panel_tch_dark_lp_init dark_lp_init_cb;
+	mtk_dsi_dark_lp_wake_cb dsi_dark_lp_wake_cb;
 };
 
 static DEFINE_MUTEX(panel_ext_lock);
 static LIST_HEAD(panel_ext_list);
 static struct _panel_rst_ctx panel_rst_ctx;
+static bool g_tch_gesture_keep_reset;
 static enum mtk_lcm_version g_lcm_version;
 
 void mtk_panel_init(struct mtk_panel_ctx *ctx)
@@ -88,6 +92,104 @@ int mtk_panel_tch_rst(struct drm_panel *panel)
 	return ret;
 }
 EXPORT_SYMBOL(mtk_panel_tch_rst);
+
+int mtk_panel_tch_unprepared_rst_reg(struct drm_panel *panel,
+				     panel_tch_unprepared_rst cb)
+{
+	mutex_lock(&panel_ext_lock);
+	if (!cb) {
+		if (panel_rst_ctx.panel == panel)
+			panel_rst_ctx.unprepared_rst_cb = NULL;
+		mutex_unlock(&panel_ext_lock);
+		return 0;
+	}
+	if (panel_rst_ctx.panel && panel_rst_ctx.panel != panel) {
+		mutex_unlock(&panel_ext_lock);
+		return -EEXIST;
+	}
+	panel_rst_ctx.panel = panel;
+	panel_rst_ctx.unprepared_rst_cb = cb;
+	mutex_unlock(&panel_ext_lock);
+
+	return 0;
+}
+EXPORT_SYMBOL(mtk_panel_tch_unprepared_rst_reg);
+
+int mtk_panel_tch_dark_lp_init_reg(struct drm_panel *panel,
+				   panel_tch_dark_lp_init cb)
+{
+	mutex_lock(&panel_ext_lock);
+	if (!cb) {
+		if (panel_rst_ctx.panel == panel)
+			panel_rst_ctx.dark_lp_init_cb = NULL;
+		mutex_unlock(&panel_ext_lock);
+		return 0;
+	}
+	if (panel_rst_ctx.panel && panel_rst_ctx.panel != panel) {
+		mutex_unlock(&panel_ext_lock);
+		return -EEXIST;
+	}
+	panel_rst_ctx.panel = panel;
+	panel_rst_ctx.dark_lp_init_cb = cb;
+	mutex_unlock(&panel_ext_lock);
+
+	return 0;
+}
+EXPORT_SYMBOL(mtk_panel_tch_dark_lp_init_reg);
+
+int mtk_panel_tch_dsi_dark_lp_wake_reg(mtk_dsi_dark_lp_wake_cb cb)
+{
+	mutex_lock(&panel_ext_lock);
+	panel_rst_ctx.dsi_dark_lp_wake_cb = cb;
+	mutex_unlock(&panel_ext_lock);
+
+	return 0;
+}
+EXPORT_SYMBOL(mtk_panel_tch_dsi_dark_lp_wake_reg);
+
+bool mtk_panel_tch_is_gesture_active(void)
+{
+	return READ_ONCE(g_tch_gesture_keep_reset);
+}
+EXPORT_SYMBOL(mtk_panel_tch_is_gesture_active);
+
+int mtk_panel_tch_set_gesture_active(bool active, bool update_unprepared_rst)
+{
+	struct drm_panel *panel;
+	panel_tch_dark_lp_init dark_lp_init_cb;
+	mtk_dsi_dark_lp_wake_cb dsi_dark_lp_wake_cb;
+	int ret = 0;
+
+	mutex_lock(&panel_ext_lock);
+	WRITE_ONCE(g_tch_gesture_keep_reset, active);
+	if (!update_unprepared_rst || !panel_rst_ctx.panel) {
+		mutex_unlock(&panel_ext_lock);
+		return 0;
+	}
+
+	if (!active) {
+		if (panel_rst_ctx.unprepared_rst_cb) {
+			ret = panel_rst_ctx.unprepared_rst_cb(
+				panel_rst_ctx.panel, 0);
+		}
+		mutex_unlock(&panel_ext_lock);
+		return ret;
+	}
+
+	ret = panel_rst_ctx.unprepared_rst_cb ?
+		panel_rst_ctx.unprepared_rst_cb(panel_rst_ctx.panel, 1) :
+		-EAGAIN;
+	panel = panel_rst_ctx.panel;
+	dark_lp_init_cb = panel_rst_ctx.dark_lp_init_cb;
+	dsi_dark_lp_wake_cb = panel_rst_ctx.dsi_dark_lp_wake_cb;
+	mutex_unlock(&panel_ext_lock);
+
+	if (ret == -EAGAIN && dsi_dark_lp_wake_cb && dark_lp_init_cb)
+		ret = dsi_dark_lp_wake_cb(panel, dark_lp_init_cb);
+
+	return ret;
+}
+EXPORT_SYMBOL(mtk_panel_tch_set_gesture_active);
 
 int mtk_panel_detach(struct mtk_panel_ctx *ctx)
 {
