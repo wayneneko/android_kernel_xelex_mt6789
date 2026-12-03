@@ -52,13 +52,18 @@ struct hodafone_lcm {
 	struct gpio_desc *reset_gpio, *disp_pwm_gpio, *vci_gpio;
 
 	bool prepared;
+	bool preparing;
+	bool unpreparing;
 	bool enabled;
+	bool reset_low;
+	bool lp_gesture_standby;
 	
 	char *board_name;
 
 	int error;
 };
 
+static DEFINE_MUTEX(q30_lcm_rst_lock);
 static struct hodafone_lcm *mlocalctx = NULL;
 
 #define lcm_dcs_write_seq(ctx, seq...)                                         \
@@ -111,14 +116,19 @@ static void lcm_dcs_write(struct hodafone_lcm *ctx, const void *data, size_t len
 	}
 }
 
-static void lcm_panel_init(struct hodafone_lcm *ctx)
+static void lcm_panel_init(struct hodafone_lcm *ctx, bool skip_hw_reset)
 {
-	gpiod_set_value(ctx->reset_gpio, 1);
-	mdelay(60);
-	gpiod_set_value(ctx->reset_gpio, 0);
-	mdelay(200);
-	gpiod_set_value(ctx->reset_gpio, 1);
-	mdelay(60);
+	if (!skip_hw_reset) {
+		gpiod_set_value(ctx->reset_gpio, 1);
+		mdelay(60);
+		gpiod_set_value(ctx->reset_gpio, 0);
+		mdelay(200);
+		gpiod_set_value(ctx->reset_gpio, 1);
+		mdelay(60);
+	} else {
+		pr_info("%s: skip hw reset for TP LP gesture wakeup\n",
+			__func__);
+	}
 	
 	lcm_dcs_write_seq_static(ctx, 0x53,0x2c);
 	mdelay(10);
@@ -198,45 +208,104 @@ static int lcm_unprepare(struct drm_panel *panel)
 {
 	struct hodafone_lcm *ctx = panel_to_hodafone_lcm(panel);
 	struct mipi_dsi_device *dsi = to_mipi_dsi_device(ctx->dev);
-	//int ret;
+	bool gesture_active = false;
 
-	if (!ctx->prepared)
+	mutex_lock(&q30_lcm_rst_lock);
+	if (!ctx->prepared) {
+		mutex_unlock(&q30_lcm_rst_lock);
 		return 0;
+	}
+	ctx->unpreparing = true;
+	mutex_unlock(&q30_lcm_rst_lock);
 
 	pr_err("%s\n", __func__);
+	ctx->error = 0;
+	lcm_dcs_write_seq_static(ctx, 0x51, 0x00);
 	mipi_dsi_dcs_set_tear_off(dsi);
 	mdelay(10);
 	mipi_dsi_dcs_set_display_off(dsi);
-	mdelay(10);
-	mipi_dsi_dcs_enter_sleep_mode(dsi);
-	mdelay(150);
+	mdelay(20);
 
-	gpiod_set_value(ctx->reset_gpio, 0);
-	
-	ctx->error = 0;
-	ctx->prepared = false;
-	
+#if defined(CONFIG_MTK_PANEL_EXT)
+	gesture_active = mtk_panel_tch_is_gesture_active();
+#endif
+	if (gesture_active) {
+		mutex_lock(&q30_lcm_rst_lock);
+#if defined(CONFIG_MTK_PANEL_EXT)
+		if (mtk_panel_tch_is_gesture_active()) {
+			ctx->lp_gesture_standby = true;
+			ctx->reset_low = false;
+			pr_info("%s: skip sleep_in (0x10) & keep reset_gpio=1 for TP LP gesture\n",
+				__func__);
+		} else
+#endif
+		{
+			gpiod_set_value(ctx->reset_gpio, 0);
+			ctx->lp_gesture_standby = false;
+			ctx->reset_low = true;
+		}
+		ctx->error = 0;
+		ctx->unpreparing = false;
+		ctx->prepared = false;
+		mutex_unlock(&q30_lcm_rst_lock);
+	} else {
+		mipi_dsi_dcs_enter_sleep_mode(dsi);
+		mdelay(150);
+
+		mutex_lock(&q30_lcm_rst_lock);
+		gpiod_set_value(ctx->reset_gpio, 0);
+		ctx->lp_gesture_standby = false;
+		ctx->reset_low = true;
+		ctx->error = 0;
+		ctx->unpreparing = false;
+		ctx->prepared = false;
+		mutex_unlock(&q30_lcm_rst_lock);
+	}
+
 	return 0;
 }
 
 static int lcm_prepare(struct drm_panel *panel)
 {
 	struct hodafone_lcm *ctx = panel_to_hodafone_lcm(panel);
-	//struct mipi_dsi_device *dsi = to_mipi_dsi_device(ctx->dev);
+	bool skip_hw_reset;
 	int ret;
-	
 
 	pr_err("%s\n", __func__);
-	if (ctx->prepared)
+	mutex_lock(&q30_lcm_rst_lock);
+	if (ctx->prepared) {
+		mutex_unlock(&q30_lcm_rst_lock);
 		return 0;
-	
-	lcm_panel_init(ctx);
+	}
+	skip_hw_reset = ctx->lp_gesture_standby && !ctx->reset_low;
+	ctx->lp_gesture_standby = false;
+	ctx->preparing = true;
+	ctx->error = 0;
+	mutex_unlock(&q30_lcm_rst_lock);
+
+	lcm_panel_init(ctx, skip_hw_reset);
+	if (ctx->error < 0 && skip_hw_reset) {
+		dev_warn(ctx->dev,
+			 "%s: fast gesture init failed (%d), retrying with hw reset\n",
+			 __func__, ctx->error);
+		ctx->error = 0;
+		lcm_panel_init(ctx, false);
+	}
 
 	ret = ctx->error;
-	if (ret < 0)
+	if (ret < 0) {
+		mutex_lock(&q30_lcm_rst_lock);
+		ctx->preparing = false;
+		mutex_unlock(&q30_lcm_rst_lock);
 		lcm_unprepare(panel);
+		return ret;
+	}
 
+	mutex_lock(&q30_lcm_rst_lock);
+	ctx->preparing = false;
+	ctx->reset_low = false;
 	ctx->prepared = true;
+	mutex_unlock(&q30_lcm_rst_lock);
 #if defined(CONFIG_MTK_PANEL_EXT)
 	mtk_panel_tch_rst(panel);
 #endif
@@ -314,9 +383,123 @@ static int panel_ext_reset(struct drm_panel *panel, int on)
 {
 	struct hodafone_lcm *ctx = panel_to_hodafone_lcm(panel);
 
+	mutex_lock(&q30_lcm_rst_lock);
 	gpiod_set_value(ctx->reset_gpio, on);
+	ctx->reset_low = !on;
+	if (!on)
+		ctx->lp_gesture_standby = false;
+	mutex_unlock(&q30_lcm_rst_lock);
 
 	return 0;
+}
+
+static int lcm_tch_unprepared_reset(struct drm_panel *panel, int on)
+{
+	struct hodafone_lcm *ctx = panel_to_hodafone_lcm(panel);
+	int changed = 0;
+
+	mutex_lock(&q30_lcm_rst_lock);
+	if (!ctx->prepared && !ctx->preparing && !ctx->unpreparing) {
+		if (!on && !ctx->reset_low) {
+			gpiod_set_value(ctx->reset_gpio, 0);
+			ctx->reset_low = true;
+			ctx->lp_gesture_standby = false;
+			changed = 1;
+			pr_info("%s: lowered reset_gpio=0 while unprepared\n",
+				__func__);
+		} else if (!on) {
+			ctx->lp_gesture_standby = false;
+		} else if (ctx->lp_gesture_standby && !ctx->reset_low) {
+			changed = 0;
+		} else if (ctx->reset_low) {
+			changed = -EAGAIN;
+			pr_info("%s: panel in deep sleep (reset_low=1), requesting dark LP wake\n",
+				__func__);
+		} else {
+			changed = -EAGAIN;
+		}
+	} else if (on && (ctx->preparing || ctx->unpreparing)) {
+		changed = -EAGAIN;
+	}
+	mutex_unlock(&q30_lcm_rst_lock);
+
+	return changed;
+}
+
+static int lcm_tch_dark_lp_init(struct drm_panel *panel)
+{
+	struct hodafone_lcm *ctx = panel_to_hodafone_lcm(panel);
+	struct mipi_dsi_device *dsi = to_mipi_dsi_device(ctx->dev);
+	int ret;
+
+	mutex_lock(&q30_lcm_rst_lock);
+	if (ctx->prepared || ctx->preparing || ctx->unpreparing) {
+		mutex_unlock(&q30_lcm_rst_lock);
+		return 0;
+	}
+	if (ctx->lp_gesture_standby && !ctx->reset_low) {
+		mutex_unlock(&q30_lcm_rst_lock);
+		return 0;
+	}
+	ctx->preparing = true;
+	ctx->error = 0;
+	mutex_unlock(&q30_lcm_rst_lock);
+
+	gpiod_set_value(ctx->reset_gpio, 0);
+	mdelay(20);
+	gpiod_set_value(ctx->reset_gpio, 1);
+	mdelay(60);
+
+	lcm_dcs_write_seq_static(ctx, 0x53, 0x2c);
+	mdelay(5);
+	lcm_dcs_write_seq_static(ctx, 0x2a, 0x00, 0x00, 0x05, 0x9f);
+	mdelay(5);
+	lcm_dcs_write_seq_static(ctx, 0x2b, 0x00, 0x00, 0x05, 0x9f);
+	mdelay(5);
+	lcm_dcs_write_seq_static(ctx, 0x36, 0x00);
+	mdelay(5);
+	lcm_dcs_write_seq_static(ctx, 0x3a, 0x77);
+	mdelay(5);
+	lcm_dcs_write_seq_static(ctx, 0x51, 0x00);
+	mdelay(5);
+	lcm_dcs_write_seq_static(ctx, 0x55, 0x00);
+	mdelay(5);
+	lcm_dcs_write_seq_static(ctx, 0x5e, 0x00);
+	mdelay(5);
+	if (ctx->error >= 0) {
+		ret = mipi_dsi_dcs_set_tear_off(dsi);
+		if (ret < 0)
+			ctx->error = ret;
+	}
+	mdelay(5);
+	lcm_dcs_write_seq_static(ctx, 0x11);
+	mdelay(125);
+	if (ctx->error >= 0) {
+		ret = mipi_dsi_dcs_set_display_off(dsi);
+		if (ret < 0)
+			ctx->error = ret;
+	}
+	mdelay(10);
+
+	mutex_lock(&q30_lcm_rst_lock);
+	ctx->preparing = false;
+	if (ctx->error < 0) {
+		ret = ctx->error;
+		gpiod_set_value(ctx->reset_gpio, 0);
+		ctx->reset_low = true;
+		ctx->lp_gesture_standby = false;
+		mutex_unlock(&q30_lcm_rst_lock);
+		dev_err(ctx->dev, "%s: dark LP init failed (%d)\n",
+			__func__, ret);
+		return ret;
+	}
+
+	ctx->reset_low = false;
+	ctx->lp_gesture_standby = true;
+	mutex_unlock(&q30_lcm_rst_lock);
+
+	pr_info("%s: dark LP standby armed (0x11+0x28, bl=0)\n", __func__);
+	return 1;
 }
 
 static int panel_ata_check(struct drm_panel *panel)
@@ -489,6 +672,8 @@ static int lcm_probe(struct mipi_dsi_device *dsi)
 
 #if defined(CONFIG_MTK_PANEL_EXT)
 	mtk_panel_tch_handle_reg(&ctx->panel);
+	mtk_panel_tch_unprepared_rst_reg(&ctx->panel, lcm_tch_unprepared_reset);
+	mtk_panel_tch_dark_lp_init_reg(&ctx->panel, lcm_tch_dark_lp_init);
 	ret = mtk_panel_ext_create(dev, &ext_params, &ext_funcs, &ctx->panel);
 	if (ret < 0)
 		return ret;
@@ -513,6 +698,8 @@ static int lcm_remove(struct mipi_dsi_device *dsi)
 	mipi_dsi_detach(dsi);
 	drm_panel_remove(&ctx->panel);
 #if defined(CONFIG_MTK_PANEL_EXT)
+	mtk_panel_tch_dark_lp_init_reg(&ctx->panel, NULL);
+	mtk_panel_tch_unprepared_rst_reg(&ctx->panel, NULL);
 	mtk_panel_detach(ext_ctx);
 	mtk_panel_remove(ext_ctx);
 #endif
