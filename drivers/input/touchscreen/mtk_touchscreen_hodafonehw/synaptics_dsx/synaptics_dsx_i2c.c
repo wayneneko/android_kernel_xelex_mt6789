@@ -27,6 +27,7 @@
 #include <linux/of_gpio.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
+#include <linux/pm.h>
 #include <linux/pm_runtime.h>
 #include <linux/interrupt.h>
 #include <linux/init.h>
@@ -452,26 +453,46 @@ MODULE_DEVICE_TABLE(of, synaptics_rmi4_of_match_table);
 #define synaptics_rmi4_of_match_table NULL
 #endif
 
-/*
-static const struct dev_pm_ops synaptics_rmi4_i2c_pm_ops = {
-#ifdef CONFIG_PM_RUNTIME
-	SET_RUNTIME_PM_OPS(synaptics_rmi4_i2c_runtime_suspend,
-					   synaptics_rmi4_i2c_runtime_resume,
-					   synaptics_rmi4_i2c_runtime_idle)
+#ifdef CONFIG_PM_SLEEP
+static int synaptics_rmi4_i2c_pm_suspend(struct device *dev)
+{
+	struct platform_device *pdev = dev_get_drvdata(dev);
+	struct synaptics_rmi4_data *rmi4_data =
+			pdev ? platform_get_drvdata(pdev) : NULL;
+
+	if (rmi4_data) {
+		reinit_completion(&rmi4_data->pm_resume_cmpl);
+		WRITE_ONCE(rmi4_data->pm_suspended, true);
+	}
+
+	return 0;
+}
+
+static int synaptics_rmi4_i2c_pm_resume(struct device *dev)
+{
+	struct platform_device *pdev = dev_get_drvdata(dev);
+	struct synaptics_rmi4_data *rmi4_data =
+			pdev ? platform_get_drvdata(pdev) : NULL;
+
+	if (rmi4_data) {
+		WRITE_ONCE(rmi4_data->pm_suspended, false);
+		complete_all(&rmi4_data->pm_resume_cmpl);
+	}
+
+	return 0;
+}
 #endif
-};
-*/
+
+static SIMPLE_DEV_PM_OPS(synaptics_rmi4_i2c_pm_ops,
+		synaptics_rmi4_i2c_pm_suspend,
+		synaptics_rmi4_i2c_pm_resume);
 
 static struct i2c_driver synaptics_rmi4_i2c_driver = {
 	.driver = {
 		.name = I2C_DRIVER_NAME,
 		.owner = THIS_MODULE,
 		.of_match_table = synaptics_rmi4_of_match_table,
-		/*
-#ifdef CONFIG_PM
 		.pm = &synaptics_rmi4_i2c_pm_ops,
-#endif
-*/
 	},
 	.probe = synaptics_rmi4_i2c_probe,
 	.remove = synaptics_rmi4_i2c_remove,
