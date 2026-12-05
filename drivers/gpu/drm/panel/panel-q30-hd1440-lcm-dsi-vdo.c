@@ -426,10 +426,65 @@ static int lcm_tch_unprepared_reset(struct drm_panel *panel, int on)
 	return changed;
 }
 
+static void lcm_tch_dark_lp_send_seq(struct hodafone_lcm *ctx,
+				     struct mipi_dsi_device *dsi,
+				     bool conservative, bool was_reset_low)
+{
+	int ret;
+
+	if (conservative || !was_reset_low) {
+		gpiod_set_value(ctx->reset_gpio, 0);
+		mdelay(conservative ? 20 : 5);
+	}
+	gpiod_set_value(ctx->reset_gpio, 1);
+	mdelay(conservative ? 60 : 35);
+
+	lcm_dcs_write_seq_static(ctx, 0x53, 0x2c);
+	if (conservative)
+		mdelay(5);
+	lcm_dcs_write_seq_static(ctx, 0x2a, 0x00, 0x00, 0x05, 0x9f);
+	if (conservative)
+		mdelay(5);
+	lcm_dcs_write_seq_static(ctx, 0x2b, 0x00, 0x00, 0x05, 0x9f);
+	if (conservative)
+		mdelay(5);
+	lcm_dcs_write_seq_static(ctx, 0x36, 0x00);
+	if (conservative)
+		mdelay(5);
+	lcm_dcs_write_seq_static(ctx, 0x3a, 0x77);
+	if (conservative)
+		mdelay(5);
+	lcm_dcs_write_seq_static(ctx, 0x51, 0x00);
+	if (conservative)
+		mdelay(5);
+	lcm_dcs_write_seq_static(ctx, 0x55, 0x00);
+	if (conservative)
+		mdelay(5);
+	lcm_dcs_write_seq_static(ctx, 0x5e, 0x00);
+	if (conservative)
+		mdelay(5);
+	if (ctx->error >= 0) {
+		ret = mipi_dsi_dcs_set_tear_off(dsi);
+		if (ret < 0)
+			ctx->error = ret;
+	}
+	if (conservative)
+		mdelay(5);
+	lcm_dcs_write_seq_static(ctx, 0x11);
+	mdelay(conservative ? 125 : 120);
+	if (ctx->error >= 0) {
+		ret = mipi_dsi_dcs_set_display_off(dsi);
+		if (ret < 0)
+			ctx->error = ret;
+	}
+	mdelay(conservative ? 10 : 2);
+}
+
 static int lcm_tch_dark_lp_init(struct drm_panel *panel)
 {
 	struct hodafone_lcm *ctx = panel_to_hodafone_lcm(panel);
 	struct mipi_dsi_device *dsi = to_mipi_dsi_device(ctx->dev);
+	bool was_reset_low;
 	int ret;
 
 	mutex_lock(&q30_lcm_rst_lock);
@@ -441,45 +496,19 @@ static int lcm_tch_dark_lp_init(struct drm_panel *panel)
 		mutex_unlock(&q30_lcm_rst_lock);
 		return 0;
 	}
+	was_reset_low = ctx->reset_low;
 	ctx->preparing = true;
 	ctx->error = 0;
 	mutex_unlock(&q30_lcm_rst_lock);
 
-	gpiod_set_value(ctx->reset_gpio, 0);
-	mdelay(20);
-	gpiod_set_value(ctx->reset_gpio, 1);
-	mdelay(60);
-
-	lcm_dcs_write_seq_static(ctx, 0x53, 0x2c);
-	mdelay(5);
-	lcm_dcs_write_seq_static(ctx, 0x2a, 0x00, 0x00, 0x05, 0x9f);
-	mdelay(5);
-	lcm_dcs_write_seq_static(ctx, 0x2b, 0x00, 0x00, 0x05, 0x9f);
-	mdelay(5);
-	lcm_dcs_write_seq_static(ctx, 0x36, 0x00);
-	mdelay(5);
-	lcm_dcs_write_seq_static(ctx, 0x3a, 0x77);
-	mdelay(5);
-	lcm_dcs_write_seq_static(ctx, 0x51, 0x00);
-	mdelay(5);
-	lcm_dcs_write_seq_static(ctx, 0x55, 0x00);
-	mdelay(5);
-	lcm_dcs_write_seq_static(ctx, 0x5e, 0x00);
-	mdelay(5);
-	if (ctx->error >= 0) {
-		ret = mipi_dsi_dcs_set_tear_off(dsi);
-		if (ret < 0)
-			ctx->error = ret;
+	lcm_tch_dark_lp_send_seq(ctx, dsi, false, was_reset_low);
+	if (ctx->error < 0) {
+		dev_warn(ctx->dev,
+			 "%s: fast dark LP init failed (%d), retrying conservatively\n",
+			 __func__, ctx->error);
+		ctx->error = 0;
+		lcm_tch_dark_lp_send_seq(ctx, dsi, true, false);
 	}
-	mdelay(5);
-	lcm_dcs_write_seq_static(ctx, 0x11);
-	mdelay(125);
-	if (ctx->error >= 0) {
-		ret = mipi_dsi_dcs_set_display_off(dsi);
-		if (ret < 0)
-			ctx->error = ret;
-	}
-	mdelay(10);
 
 	mutex_lock(&q30_lcm_rst_lock);
 	ctx->preparing = false;
