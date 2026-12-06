@@ -303,12 +303,48 @@ static void gpio_led_shutdown(struct platform_device *pdev)
 	}
 }
 
+#ifdef CONFIG_PM_SLEEP
+/*
+ * Software blinking is driven by a kernel timer, which stops while the
+ * system is suspended, and the LED core switches the LED off on suspend.
+ * A notification LED would then go dark as soon as the device sleeps, so
+ * keep LEDs that are blinking lit until resume instead; the LED core
+ * restores their state and the blink timer carries on from there.
+ *
+ * This runs after the LED class devices (our children) have suspended.
+ */
+static int gpio_led_suspend(struct device *dev)
+{
+	struct gpio_leds_priv *priv = dev_get_drvdata(dev);
+	int i;
+
+	for (i = 0; i < priv->num_leds; i++) {
+		struct gpio_led_data *led = &priv->leds[i];
+
+		if (!(led->cdev.flags & LED_CORE_SUSPENDRESUME) ||
+		    !test_bit(LED_BLINK_SW, &led->cdev.work_flags) ||
+		    !led->cdev.blink_delay_on)
+			continue;
+
+		if (led->can_sleep)
+			gpiod_set_value_cansleep(led->gpiod, 1);
+		else
+			gpiod_set_value(led->gpiod, 1);
+	}
+
+	return 0;
+}
+#endif
+
+static SIMPLE_DEV_PM_OPS(gpio_led_pm_ops, gpio_led_suspend, NULL);
+
 static struct platform_driver gpio_led_driver = {
 	.probe		= gpio_led_probe,
 	.shutdown	= gpio_led_shutdown,
 	.driver		= {
 		.name	= "leds-gpio",
 		.of_match_table = of_gpio_leds_match,
+		.pm	= &gpio_led_pm_ops,
 	},
 };
 
