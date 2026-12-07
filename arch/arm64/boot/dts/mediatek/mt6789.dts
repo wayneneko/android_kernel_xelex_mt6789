@@ -4545,7 +4545,7 @@
 			mboxes = <&gce 0 0 CMDQ_THR_PRIO_4>,
 				<&gce 1 0 CMDQ_THR_PRIO_4>,
 				<&gce 2 0 CMDQ_THR_PRIO_4>,
-				<&gce 3 CMDQ_NO_TIMEOUT CMDQ_THR_PRIO_2>,
+				<&gce 3 CMDQ_NO_TIMEOUT CMDQ_THR_PRIO_4>,
 				<&gce 4 0 CMDQ_THR_PRIO_4>,
 				<&gce 6 0 CMDQ_THR_PRIO_3>;
 
@@ -4580,7 +4580,7 @@
 			gce-events =
 				<&gce CMDQ_EVENT_DISP_STREAM_DONE_ENG_EVENT_0>,
 				<&gce CMDQ_SYNC_TOKEN_CONFIG_DIRTY>,
-				<&gce CMDQ_EVENT_DISP_DSI0_TE_ENG_EVENT>,
+				<&gce CMDQ_SYNC_TOKEN_USER_1>,
 				<&gce CMDQ_SYNC_TOKEN_STREAM_EOF>,
 				<&gce CMDQ_EVENT_DISP_DSI0_FRAME_DONE>,
 				<&gce CMDQ_SYNC_TOKEN_ESD_EOF>,
@@ -4668,7 +4668,7 @@
 				<0>, /*MTK_DRM_OPT_DELAYED_TRIGGER*/
 				<1>, /*MTK_DRM_OPT_OVL_EXT_LAYER*/
 				<0>, /*MTK_DRM_OPT_AOD*/
-				<1>, /*MTK_DRM_OPT_RPO*/
+				<0>, /*MTK_DRM_OPT_RPO*/
 				<0>, /*MTK_DRM_OPT_DUAL_PIPE*/
 				<0>, /*MTK_DRM_OPT_DC_BY_HRT*/
 				<0>, /*MTK_DRM_OPT_OVL_WCG*/

@@ -24,6 +24,7 @@
 #include <drm/drm_file.h>
 #include <drm/drm_ioctl.h>
 #endif
+#include <drm/drm_fourcc.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_property.h>
 #ifdef CONFIG_MTK_DCS
@@ -132,6 +133,26 @@ bool mtk_is_yuv(uint32_t format)
 	case DRM_FORMAT_YVU422:
 	case DRM_FORMAT_YUV444:
 	case DRM_FORMAT_YVU444:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool is_mdp_rsz_yuv_fmt(uint32_t format)
+{
+	if (mtk_is_yuv(format))
+		return true;
+
+	switch (format) {
+	case DRM_FORMAT_YUYV:
+	case DRM_FORMAT_YVYU:
+	case DRM_FORMAT_UYVY:
+	case DRM_FORMAT_VYUY:
+	case DRM_FORMAT_YUV420:
+	case DRM_FORMAT_YVU420:
+	case DRM_FORMAT_NV12:
+	case DRM_FORMAT_NV21:
 		return true;
 	default:
 		return false;
@@ -610,6 +631,13 @@ int mtk_rollback_resize_layer_to_GPU_range(
 
 	for (i = start_idx; i <= end_idx; i++) {
 		lc = &disp_info->input_config[disp_idx][i];
+		if (disp_idx == HRT_PRIMARY &&
+		    !is_mdp_rsz_yuv_fmt(lc->src_fmt) &&
+		    mtk_has_layer_cap(lc, MTK_MDP_RSZ_LAYER)) {
+			lc->layer_caps &= ~MTK_MDP_RSZ_LAYER;
+			mtk_rollback_layer_to_GPU(disp_info, disp_idx, i);
+			continue;
+		}
 		if ((lc->src_height != lc->dst_height) ||
 		    (lc->src_width != lc->dst_width)) {
 			if (mtk_has_layer_cap(lc, MTK_MDP_RSZ_LAYER))
@@ -631,6 +659,9 @@ int mtk_rollback_resize_layer_to_GPU_range(
 		     i <= disp_info->gles_tail[disp_idx]; i++) {
 			lc = &disp_info->input_config[disp_idx][i];
 			lc->ext_sel_layer = -1;
+			if (disp_idx == HRT_PRIMARY &&
+			    !is_mdp_rsz_yuv_fmt(lc->src_fmt))
+				lc->layer_caps &= ~MTK_MDP_RSZ_LAYER;
 		}
 	}
 
@@ -767,6 +798,9 @@ static int rollback_to_GPU(struct drm_mtk_layering_info *info, int disp,
 		if (mtk_has_layer_cap(l_info, MTK_DISP_RSZ_LAYER)) {
 			l_info->layer_caps &= ~MTK_DISP_RSZ_LAYER;
 		}
+		if (disp == HRT_PRIMARY &&
+		    !is_mdp_rsz_yuv_fmt(l_info->src_fmt))
+			l_info->layer_caps &= ~MTK_MDP_RSZ_LAYER;
 	}
 
 	if (info->gles_tail[disp] + 1 < info->layer_num[disp]) {
@@ -1718,7 +1752,8 @@ static int mtk_lye_get_lye_id(int disp_idx, struct drm_device *drm_dev,
 	return get_phy_ovl_index(drm_dev, disp_idx, layer_map_idx);
 }
 
-static void clear_layer(struct drm_mtk_layering_info *disp_info)
+static void clear_layer(struct drm_mtk_layering_info *disp_info,
+			const struct drm_mtk_layering_info *disp_info_user)
 {
 	int di = 0;
 	int i = 0;
@@ -1729,6 +1764,8 @@ static void clear_layer(struct drm_mtk_layering_info *disp_info)
 
 	for (di = 0; di < HRT_DISP_TYPE_NUM; di++) {
 		int g_head = disp_info->gles_head[di];
+		int u_head = disp_info_user ? disp_info_user->gles_head[di] : -1;
+		int u_tail = disp_info_user ? disp_info_user->gles_tail[di] : -1;
 		int top = -1;
 
 		if (disp_info->layer_num[di] <= 1)
@@ -1738,6 +1775,12 @@ static void clear_layer(struct drm_mtk_layering_info *disp_info)
 
 		for (i = disp_info->layer_num[di] - 1; i >= g_head; i--) {
 			c = &disp_info->input_config[di][i];
+			if (u_head != -1 && i >= u_head && i <= u_tail)
+				continue;
+			if ((c->src_width != c->dst_width ||
+			     c->src_height != c->dst_height) &&
+			    !mtk_has_layer_cap(c, MTK_MDP_RSZ_LAYER))
+				continue;
 			if (mtk_has_layer_cap(c, MTK_LAYERING_OVL_ONLY) &&
 			    mtk_has_layer_cap(c, MTK_CLIENT_CLEAR_LAYER)) {
 				top = i;
@@ -1940,6 +1983,7 @@ static inline int get_scale_cnt(struct drm_mtk_layering_info *disp_info)
 }
 
 static int dispatch_gles_range(struct drm_mtk_layering_info *disp_info,
+			const struct drm_mtk_layering_info *disp_info_user,
 			struct drm_device *drm_dev)
 {
 	int disp_idx;
@@ -1985,7 +2029,7 @@ static int dispatch_gles_range(struct drm_mtk_layering_info *disp_info,
 		disp_info->hrt_weight = max_ovl_cnt * 4;
 	}
 
-	clear_layer(disp_info);
+	clear_layer(disp_info, disp_info_user);
 	clear_mml_caps_for_gles_layer(disp_info, drm_dev);
 
 	return 0;
@@ -3168,7 +3212,7 @@ static int layering_rule_start(struct drm_mtk_layering_info *disp_info_user,
 
 	lyeblob_ids = kzalloc(sizeof(struct mtk_drm_lyeblob_ids), GFP_KERNEL);
 
-	dispatch_gles_range(&layering_info, dev);
+	dispatch_gles_range(&layering_info, disp_info_user, dev);
 
 	/* adjust scenario after dispatch gles range */
 	scale_num = get_scale_cnt(&layering_info);

@@ -15,6 +15,9 @@
 #include <drm/drm_panel.h>
 #include <drm/drm_bridge.h>
 #include <video/videomode.h>
+#include <linux/hrtimer.h>
+#include <linux/spinlock.h>
+#include <linux/workqueue.h>
 #include "mtk_drm_crtc.h"
 #include "mtk_drm_ddp_comp.h"
 #include "mtk_panel_ext.h"
@@ -127,6 +130,47 @@ struct mtk_dsi {
 	struct drm_property *connector_property[CONNECTOR_PROP_MAX];
 	unsigned int prop_val[CONNECTOR_PROP_MAX];
 	bool pending_switch;
+
+	/* Command-Mode adaptive V-Blank PLL & GCE TE sync */
+	spinlock_t vsync_pll_lock;
+	struct hrtimer vsync_hrtimer;
+	struct work_struct p26_pll_work;
+	bool dsi_reg_accessible;
+	bool trig_loop_active;
+	bool vsync_timer_active;
+	bool te_probe_active;
+	bool te_probe_done;
+	bool te_vblank_locked;
+	bool p26_coldboot_dcs_done;
+	bool dcs45_valid;
+	u8 p26_sync_mode;
+	u8 dcs0e_val;
+	int dcs0e_ret;
+	u16 dcs45_sl1;
+	u16 dcs45_sl2;
+	u16 dcs45_vtotal;
+	u16 dcs45_cal_sl;
+	ktime_t dcs45_cal_t;
+	ktime_t dcs45_vblank_anchor;
+	s64 dcs45_period_ns;
+	s64 dcs45_locked_period_ns;
+	unsigned int p26_target_pll_clk;
+	unsigned int te_probe_edges;
+	unsigned int te_probe_max_edges;
+	ktime_t te_probe_start;
+	ktime_t te_probe_deadline;
+	ktime_t te_first_edge;
+	ktime_t te_last_edge;
+	s64 te_min_delta_ns;
+	s64 te_max_delta_ns;
+	s64 locked_gap_thresh_ns;
+	unsigned int te_cand_cnt;
+	ktime_t te_cand_t[16];
+	s64 te_cand_gap[16];
+	ktime_t te_vblank_anchor;
+	s64 vsync_period_ns;
+	ktime_t next_vsync_target;
+	unsigned int vsync_tick_cnt;
 };
 
 enum dsi_porch_type;

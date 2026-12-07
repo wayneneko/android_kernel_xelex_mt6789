@@ -758,7 +758,13 @@ static void mtk_drm_idlemgr_disable_crtc(struct drm_crtc *crtc)
 	/* 7. power off all modules in this CRTC */
 	mtk_crtc_ddp_unprepare(mtk_crtc);
 
-	drm_crtc_vblank_off(crtc);
+	/*
+	 * Keep DRM vblank inmodeset=0 on primary Command-Mode idle so HWC
+	 * waitNextVsync (drm_vblank_get) never fails with -EINVAL (-1) and
+	 * can trigger enable_vblank -> vblank_enable_task to wake idlemgr.
+	 */
+	if (!(crtc_id == 0 && mtk_crtc_is_frame_trigger_mode(crtc)))
+		drm_crtc_vblank_off(crtc);
 
 	mtk_crtc_vblank_irq(&mtk_crtc->base);
 	mtk_gce_backup_slot_save(mtk_crtc, __func__);
@@ -870,7 +876,8 @@ static void mtk_drm_idlemgr_enable_crtc(struct drm_crtc *crtc)
 				&en);
 
 	/* 11. set vblank */
-	drm_crtc_vblank_on(crtc);
+	if (!(crtc_id == 0 && mtk_crtc_is_frame_trigger_mode(crtc)))
+		drm_crtc_vblank_on(crtc);
 
 	/* 12. enable fake vsync if need */
 	mtk_drm_fake_vsync_switch(crtc, true);
