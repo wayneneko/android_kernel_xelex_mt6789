@@ -146,11 +146,11 @@ static void lcm_panel_init(struct hodafone_lcm *ctx, bool skip_hw_reset)
 	mdelay(10);
 	lcm_dcs_write_seq_static(ctx, 0x5e,0x00);
 	mdelay(10);
-	lcm_dcs_write_seq_static(ctx, 0x35,0x00);
-	mdelay(10);
-	lcm_dcs_write_seq_static(ctx,0x11);	//sleep out
+	lcm_dcs_write_seq_static(ctx, 0x11);	/* sleep out */
 	mdelay(125);
-	lcm_dcs_write_seq_static(ctx,0x29);	//display on
+	lcm_dcs_write_seq_static(ctx, 0x35, 0x00); /* set_tear_on (V-Blank) after OTP reload */
+	mdelay(10);
+	lcm_dcs_write_seq_static(ctx, 0x29);	/* display on */
 	mdelay(10);
 	
 }
@@ -372,7 +372,8 @@ static struct mtk_panel_params ext_params = {
 	},
 	.dyn = {
 		.switch_en = 1,
-		.pll_clk = PLL_CLK,
+		.pll_clk = PLL_CLK_SLOPE_MATCH,
+		.data_rate = PLL_CLK_SLOPE_MATCH * 2,
 	},
 	//.cmd_null_pkt_en = 1,
     //.cmd_null_pkt_len = 200,

@@ -20,7 +20,8 @@
 #define PHYSICAL_WIDTH              80000
 #define PHYSICAL_HEIGHT             80000
 
-#define PLL_CLK                     386
+#define PLL_CLK                     494
+#define PLL_CLK_SLOPE_MATCH         406
 
 #define HSA                         4
 #define HBP                         30
