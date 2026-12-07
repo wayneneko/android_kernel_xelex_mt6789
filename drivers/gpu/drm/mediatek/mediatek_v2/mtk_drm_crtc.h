@@ -1023,6 +1023,10 @@ unsigned int mtk_drm_primary_display_get_debug_state(
 bool mtk_crtc_with_trigger_loop(struct drm_crtc *crtc);
 void mtk_crtc_stop_trig_loop(struct drm_crtc *crtc);
 void mtk_crtc_start_trig_loop(struct drm_crtc *crtc);
+void mtk_dsi_cmd_vsync_start(struct drm_crtc *crtc);
+void mtk_dsi_cmd_vsync_on_vblank_enable(struct drm_crtc *crtc);
+void mtk_dsi_cmd_vsync_trig_stop(struct drm_crtc *crtc);
+void mtk_dsi_cmd_vsync_stop(struct drm_crtc *crtc);
 
 bool mtk_crtc_with_sodi_loop(struct drm_crtc *crtc);
 void mtk_crtc_stop_sodi_loop(struct drm_crtc *crtc);
