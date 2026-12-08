@@ -22,7 +22,15 @@ AR       = $(HOSTAR)
 CC       = $(HOSTCC)
 LD       = $(HOSTLD)
 ARCH     = $(HOSTARCH)
+CROSS_COMPILE =
 RM      ?= rm
+
+HOST_CFLAGS  := $(filter-out -std=gnu89,$(KBUILD_HOSTCFLAGS))
+HOST_LDFLAGS := $(KBUILD_HOSTLDFLAGS)
+HOST_OVERRIDES := AR="$(AR)" CC="$(CC)" LD="$(LD)" ARCH="$(ARCH)" \
+                  CROSS_COMPILE="" \
+                  EXTRA_CFLAGS="$(HOST_CFLAGS)" \
+                  LDFLAGS="$(HOST_LDFLAGS)"
 
 OUTPUT ?= $(srctree)/tools/bpf/resolve_btfids/
 
@@ -42,20 +50,22 @@ $(OUTPUT) $(OUTPUT)/libbpf $(OUTPUT)/libsubcmd:
 	$(Q)mkdir -p $(@)
 
 $(SUBCMDOBJ): fixdep FORCE | $(OUTPUT)/libsubcmd
-	$(Q)$(MAKE) -C $(SUBCMD_SRC) OUTPUT=$(abspath $(dir $@))/ $(abspath $@)
+	$(Q)$(MAKE) -C $(SUBCMD_SRC) OUTPUT=$(abspath $(dir $@))/ $(HOST_OVERRIDES) $(abspath $@)
 
 $(BPFOBJ): $(wildcard $(LIBBPF_SRC)/*.[ch] $(LIBBPF_SRC)/Makefile) | $(OUTPUT)/libbpf
-	$(Q)$(MAKE) $(submake_extras) -C $(LIBBPF_SRC)  OUTPUT=$(abspath $(dir $@))/ $(abspath $@)
+	$(Q)$(MAKE) $(submake_extras) -C $(LIBBPF_SRC) OUTPUT=$(abspath $(dir $@))/ $(HOST_OVERRIDES) $(abspath $@)
 
 CFLAGS := -g \
+          $(HOST_CFLAGS) \
           -I$(srctree)/tools/include \
           -I$(srctree)/tools/include/uapi \
           -I$(LIBBPF_SRC) \
           -I$(SUBCMD_SRC)
 
+LDFLAGS += $(HOST_LDFLAGS)
 LIBS = -lelf -lz
 
-export srctree OUTPUT CFLAGS Q
+export srctree OUTPUT CFLAGS LDFLAGS HOSTAR HOSTLD Q
 include $(srctree)/tools/build/Makefile.include
 
 $(BINARY_IN): fixdep FORCE | $(OUTPUT)
