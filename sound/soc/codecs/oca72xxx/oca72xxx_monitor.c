@@ -413,9 +413,11 @@ static int oca_monitor_get_battery_capacity(struct device *dev,
 	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_CAPACITY, &prop);
 	if (ret < 0) {
 		OCA_DEV_LOGE(dev, "get vbat capacity failed");
+		power_supply_put(psy);
 		return -EINVAL;
 	}
 	*vbat_capacity = prop.intval;
+	power_supply_put(psy);
 	OCA_DEV_LOGI(dev, "The percentage is %d",
 		*vbat_capacity);
 
@@ -432,7 +434,7 @@ static int oca_search_vmax_from_table(struct device *dev,
 	struct oca_monitor_header *monitor_hdr = &monitor->monitor_hdr;
 	struct vmax_step_config *vmax_cfg = monitor->vmax_cfg;
 
-	if (monitor->bin_status == OCA_MONITOR_CFG_WAIT) {
+	if (monitor->bin_status == OCA_MONITOR_CFG_WAIT || !vmax_cfg) {
 		OCA_DEV_LOGE(dev, "vmax_cfg not loaded or parse failed");
 		return -ENODATA;
 	}
@@ -473,11 +475,10 @@ static int oca_search_vmax_from_table(struct device *dev,
  *monitor_esd_func
  *
  ***************************************************************************/
-static int oca_chip_status_recover(struct oca72xxx *oca72xxx)
+static int oca_chip_status_recover(struct oca72xxx *oca72xxx, char *profile)
 {
 	int ret = -1;
 	struct oca_monitor *monitor = &oca72xxx->monitor;
-	char *profile = oca72xxx->current_profile;
 
 	OCA_DEV_LOGD(oca72xxx->dev, "enter");
 
@@ -501,16 +502,34 @@ static int oca_chip_status_recover(struct oca72xxx *oca72xxx)
 
 static int oca_monitor_chip_esd_check_work(struct oca72xxx *oca72xxx)
 {
+	char target_profile[OCA_PROFILE_STR_MAX] = { 0 };
 	int ret = 0;
 	int i = 0;
+
+	mutex_lock(&oca72xxx->reg_lock);
+	if (!oca72xxx->current_profile ||
+	    0 == strncmp(oca72xxx->current_profile,
+			 oca72xxx->prof_off_name, OCA_PROFILE_STR_MAX)) {
+		mutex_unlock(&oca72xxx->reg_lock);
+		return -ECANCELED;
+	}
+	snprintf(target_profile, sizeof(target_profile), "%s",
+		 oca72xxx->current_profile);
+	mutex_unlock(&oca72xxx->reg_lock);
 
 	for (i = 0; i < REG_STATUS_CHECK_MAX; i++) {
 		OCA_DEV_LOGD(oca72xxx->dev, "reg_status_check[%d]", i);
 
+		mutex_lock(&oca72xxx->reg_lock);
 		ret = oca72xxx_dev_esd_reg_status_check(&oca72xxx->oca_dev);
 		if (ret < 0) {
-			oca_chip_status_recover(oca72xxx);
-		} else {
+			ret = oca_chip_status_recover(oca72xxx, target_profile);
+			if (ret == 0)
+				ret = oca72xxx_dev_esd_reg_status_check(&oca72xxx->oca_dev);
+		}
+		mutex_unlock(&oca72xxx->reg_lock);
+
+		if (ret == 0) {
 			OCA_DEV_LOGD(oca72xxx->dev, "chip status check succeed");
 			break;
 		}
@@ -519,7 +538,9 @@ static int oca_monitor_chip_esd_check_work(struct oca72xxx *oca72xxx)
 
 	if (ret < 0) {
 		OCA_DEV_LOGE(oca72xxx->dev, "chip status recover failed,chip off");
+		mutex_lock(&oca72xxx->reg_lock);
 		oca72xxx_update_profile_esd(oca72xxx, oca72xxx->prof_off_name);
+		mutex_unlock(&oca72xxx->reg_lock);
 		return ret;
 	}
 
@@ -568,6 +589,9 @@ static void oca_monitor_with_dsp_vmax_work(struct device *dev,
 	int vmax_set = 0;
 	int vbat_capacity = 0;
 	int ave_capacity = 0;
+	bool should_update = false;
+	struct oca72xxx *oca72xxx =
+		container_of(monitor, struct oca72xxx, monitor);
 	struct oca_monitor_header *monitor_hdr = &monitor->monitor_hdr;
 
 	OCA_DEV_LOGD(dev, "enter with dsp monitor");
@@ -576,17 +600,19 @@ static void oca_monitor_with_dsp_vmax_work(struct device *dev,
 	if (ret < 0)
 		return;
 
+	mutex_lock(&oca72xxx->reg_lock);
 	if (monitor->timer_cnt < monitor_hdr->monitor_count) {
 		monitor->timer_cnt++;
 		monitor->vbat_sum += vbat_capacity;
-			OCA_DEV_LOGI(dev, "timer_cnt = %d",
+		OCA_DEV_LOGI(dev, "timer_cnt = %d",
 			monitor->timer_cnt);
 	}
 	if ((monitor->timer_cnt >= monitor_hdr->monitor_count) ||
 	    (monitor->first_entry == OCA_FIRST_ENTRY)) {
 		if (monitor->first_entry == OCA_FIRST_ENTRY)
 			monitor->first_entry = OCA_NOT_FIRST_ENTRY;
-		ave_capacity = monitor->vbat_sum / monitor->timer_cnt;
+		ave_capacity = (monitor->timer_cnt > 0) ?
+			(monitor->vbat_sum / monitor->timer_cnt) : vbat_capacity;
 
 		if (monitor->custom_capacity)
 			ave_capacity = monitor->custom_capacity;
@@ -598,16 +624,23 @@ static void oca_monitor_with_dsp_vmax_work(struct device *dev,
 		if (ret < 0)
 			OCA_DEV_LOGE(dev, "not find vmax_vol");
 		else
-			oca_monitor_update_vmax_to_dsp(dev, monitor, vmax_set);
+			should_update = true;
 
 		monitor->timer_cnt = 0;
 		monitor->vbat_sum = 0;
 	}
+	mutex_unlock(&oca72xxx->reg_lock);
+
+	if (should_update)
+		oca_monitor_update_vmax_to_dsp(dev, monitor, vmax_set);
 }
 
 static void oca_monitor_work_func(struct work_struct *work)
 {
 	int ret = 0;
+	bool run_vmax = false;
+	bool resched = false;
+	uint32_t delay_ms = OCA_DEFAULT_MONITOR_TIME;
 	struct oca72xxx *oca72xxx = container_of(work,
 				struct oca72xxx, monitor.with_dsp_work.work);
 	struct device *dev = oca72xxx->dev;
@@ -622,17 +655,30 @@ static void oca_monitor_work_func(struct work_struct *work)
 			return;
 	}
 
-	if (monitor_hdr->monitor_switch && !(oca72xxx->oca_dev.is_rec_mode) &&
-		monitor->open_dsp_en && monitor->bin_status == OCA_ACF_UPDATE) {
+	mutex_lock(&oca72xxx->reg_lock);
+	run_vmax = (monitor_hdr->monitor_switch &&
+		    !(oca72xxx->oca_dev.is_rec_mode) &&
+		    monitor->open_dsp_en &&
+		    monitor->bin_status == OCA_ACF_UPDATE);
+	mutex_unlock(&oca72xxx->reg_lock);
+
+	if (run_vmax) {
 		OCA_DEV_LOGD(dev, "start low power protection");
 		oca_monitor_with_dsp_vmax_work(dev, monitor);
 	}
 
-	if (monitor->esd_enable || (monitor_hdr->monitor_switch &&
-		!(oca72xxx->oca_dev.is_rec_mode) && monitor->open_dsp_en &&
-		monitor->bin_status == OCA_ACF_UPDATE)) {
+	mutex_lock(&oca72xxx->reg_lock);
+	resched = (monitor->esd_enable ||
+		   (monitor_hdr->monitor_switch &&
+		    !(oca72xxx->oca_dev.is_rec_mode) &&
+		    monitor->open_dsp_en &&
+		    monitor->bin_status == OCA_ACF_UPDATE));
+	delay_ms = monitor_hdr->monitor_time;
+	mutex_unlock(&oca72xxx->reg_lock);
+
+	if (resched) {
 		schedule_delayed_work(&monitor->with_dsp_work,
-			msecs_to_jiffies(monitor_hdr->monitor_time));
+			msecs_to_jiffies(delay_ms));
 	}
 }
 
@@ -694,12 +740,14 @@ int oca72xxx_monitor_no_dsp_get_vmax(struct oca_monitor *monitor, int32_t *vmax)
 	if (ret < 0)
 		return ret;
 
+	mutex_lock(&oca72xxx->reg_lock);
 	if (monitor->custom_capacity)
 		vbat_capacity = monitor->custom_capacity;
 	OCA_DEV_LOGI(dev, "get_battery_capacity is[%d]", vbat_capacity);
 
 	ret = oca_search_vmax_from_table(dev, monitor,
 				vbat_capacity, &vmax_vol);
+	mutex_unlock(&oca72xxx->reg_lock);
 	if (ret < 0) {
 		OCA_DEV_LOGE(dev, "not find vmax_vol");
 		return ret;
@@ -742,13 +790,13 @@ static ssize_t oca_attr_set_esd_enable(struct device *dev,
 	struct oca72xxx *oca72xxx = dev_get_drvdata(dev);
 	struct oca_monitor *monitor = &oca72xxx->monitor;
 
-	if (strlen(buf) > OCA_ESD_ENABLE_STRLEN) {
+	if (len >= OCA_ESD_ENABLE_STRLEN || strlen(buf) >= OCA_ESD_ENABLE_STRLEN) {
 		OCA_DEV_LOGE(oca72xxx->dev, "input esd_enable_str_len is out of max[%d]",
 				OCA_ESD_ENABLE_STRLEN);
 		return -EINVAL;
 	}
 
-	if (sscanf(buf, "%s", esd_enable) == 1) {
+	if (sscanf(buf, "%15s", esd_enable) == 1) {
 		OCA_DEV_LOGD(oca72xxx->dev, "input esd-enable=[%s]", esd_enable);
 		if (!strcmp(esd_enable, "true"))
 			monitor->esd_enable = OCA_ESD_ENABLE;
@@ -842,6 +890,7 @@ static ssize_t oca_attr_get_vmax(struct device *dev,
 		OCA_DEV_LOGI(oca72xxx->dev, "get_battery_capacity is [%d]",
 			vbat_capacity);
 
+		mutex_lock(&oca72xxx->reg_lock);
 		if (monitor->custom_capacity) {
 			vbat_capacity = monitor->custom_capacity;
 			OCA_DEV_LOGI(oca72xxx->dev, "get custom_capacity is [%d]",
@@ -850,6 +899,7 @@ static ssize_t oca_attr_get_vmax(struct device *dev,
 
 		ret = oca_search_vmax_from_table(oca72xxx->dev, monitor,
 					vbat_capacity, &vmax_get);
+		mutex_unlock(&oca72xxx->reg_lock);
 		if (ret < 0) {
 			OCA_DEV_LOGE(oca72xxx->dev, "not find vmax_vol");
 			len += snprintf(buf + len, PAGE_SIZE - len,
@@ -898,13 +948,17 @@ static ssize_t oca_attr_get_monitor_switch(struct device *dev,
 			struct device_attribute *attr, char *buf)
 {
 	ssize_t len = 0;
+	uint32_t sw;
 	struct oca72xxx *oca72xxx = dev_get_drvdata(dev);
 	struct oca_monitor *monitor = &oca72xxx->monitor;
 	struct oca_monitor_header *monitor_hdr = &monitor->monitor_hdr;
 
+	mutex_lock(&oca72xxx->reg_lock);
+	sw = monitor_hdr->monitor_switch;
+	mutex_unlock(&oca72xxx->reg_lock);
+
 	len += snprintf(buf + len, PAGE_SIZE - len,
-			"oca72xxx monitor switch: %u\n",
-			monitor_hdr->monitor_switch);
+			"oca72xxx monitor switch: %u\n", sw);
 	return len;
 }
 
@@ -917,13 +971,17 @@ int oca72xxx_dev_monitor_switch_set(struct oca_monitor *monitor, uint32_t enable
 
 	OCA_DEV_LOGI(oca72xxx->dev, "monitor switch set =%d", enable);
 
+	mutex_lock(&oca72xxx->reg_lock);
 	if (!monitor->bin_status) {
 		OCA_DEV_LOGE(oca72xxx->dev, "bin parse faile or not loaded,set invalid");
+		mutex_unlock(&oca72xxx->reg_lock);
 		return -EINVAL;
 	}
 
-	if (monitor_hdr->monitor_switch == enable)
+	if (monitor_hdr->monitor_switch == enable) {
+		mutex_unlock(&oca72xxx->reg_lock);
 		return 0;
+	}
 
 	if (enable > 0) {
 		monitor_hdr->monitor_switch = 1;
@@ -936,6 +994,7 @@ int oca72xxx_dev_monitor_switch_set(struct oca_monitor *monitor, uint32_t enable
 	} else {
 		monitor_hdr->monitor_switch = 0;
 	}
+	mutex_unlock(&oca72xxx->reg_lock);
 
 	return 0;
 }
@@ -963,13 +1022,17 @@ static ssize_t oca_attr_get_monitor_time(struct device *dev,
 			struct device_attribute *attr, char *buf)
 {
 	ssize_t len = 0;
+	uint32_t monitor_time;
 	struct oca72xxx *oca72xxx = dev_get_drvdata(dev);
 	struct oca_monitor *monitor = &oca72xxx->monitor;
 	struct oca_monitor_header *monitor_hdr = &monitor->monitor_hdr;
 
+	mutex_lock(&oca72xxx->reg_lock);
+	monitor_time = monitor_hdr->monitor_time;
+	mutex_unlock(&oca72xxx->reg_lock);
+
 	len += snprintf(buf + len, PAGE_SIZE - len,
-			"oca_monitor_timer = %u(ms)\n",
-			monitor_hdr->monitor_time);
+			"oca_monitor_timer = %u(ms)\n", monitor_time);
 	return len;
 }
 
@@ -988,8 +1051,10 @@ static ssize_t oca_attr_set_monitor_time(struct device *dev,
 
 	OCA_DEV_LOGI(oca72xxx->dev, "input monitor timer=%d(ms)", timer_val);
 
+	mutex_lock(&oca72xxx->reg_lock);
 	if (!monitor->bin_status) {
 		OCA_DEV_LOGE(oca72xxx->dev, "bin parse faile or not loaded,set invalid");
+		mutex_unlock(&oca72xxx->reg_lock);
 		return -EINVAL;
 	}
 
@@ -997,6 +1062,7 @@ static ssize_t oca_attr_set_monitor_time(struct device *dev,
 		monitor_hdr->monitor_time = timer_val;
 	else
 		OCA_DEV_LOGI(oca72xxx->dev, "no_change monitor_time");
+	mutex_unlock(&oca72xxx->reg_lock);
 
 	return count;
 }
@@ -1005,13 +1071,17 @@ static ssize_t oca_attr_get_monitor_count(struct device *dev,
 			struct device_attribute *attr, char *buf)
 {
 	ssize_t len = 0;
+	uint32_t monitor_count;
 	struct oca72xxx *oca72xxx = dev_get_drvdata(dev);
 	struct oca_monitor *monitor = &oca72xxx->monitor;
 	struct oca_monitor_header *monitor_hdr = &monitor->monitor_hdr;
 
+	mutex_lock(&oca72xxx->reg_lock);
+	monitor_count = monitor_hdr->monitor_count;
+	mutex_unlock(&oca72xxx->reg_lock);
+
 	len += snprintf(buf + len, PAGE_SIZE - len,
-			"oca_monitor_count = %u\n",
-			monitor_hdr->monitor_count);
+			"oca_monitor_count = %u\n", monitor_count);
 	return len;
 }
 
@@ -1029,8 +1099,10 @@ static ssize_t oca_attr_set_monitor_count(struct device *dev,
 		return ret;
 	OCA_DEV_LOGI(oca72xxx->dev, "input monitor count=%d", monitor_count);
 
+	mutex_lock(&oca72xxx->reg_lock);
 	if (!monitor->bin_status) {
 		OCA_DEV_LOGE(oca72xxx->dev, "bin parse faile or not loaded,set invalid");
+		mutex_unlock(&oca72xxx->reg_lock);
 		return -EINVAL;
 	}
 
@@ -1038,6 +1110,7 @@ static ssize_t oca_attr_set_monitor_count(struct device *dev,
 		monitor_hdr->monitor_count = monitor_count;
 	else
 		OCA_DEV_LOGI(oca72xxx->dev, "no_change monitor_count");
+	mutex_unlock(&oca72xxx->reg_lock);
 
 	return count;
 }

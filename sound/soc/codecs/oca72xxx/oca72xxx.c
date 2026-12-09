@@ -70,12 +70,12 @@ static const char *const oca72xxx_monitor_switch[] = {"Disable", "Enable"};
 static const char *const oca72xxx_spin_switch[] = {"spin_0", "spin_90",
 					 "spin_180", "spin_270"};
 #ifdef OCA_KERNEL_VER_OVER_4_19_1
-static struct oca_componet_codec_ops oca_componet_codec_ops = {
+static struct oca_componet_codec_ops __maybe_unused oca_componet_codec_ops = {
 	.add_codec_controls = snd_soc_add_component_controls,
 	.unregister_codec = snd_soc_unregister_component,
 };
 #else
-static struct oca_componet_codec_ops oca_componet_codec_ops = {
+static struct oca_componet_codec_ops __maybe_unused oca_componet_codec_ops = {
 	.add_codec_controls = snd_soc_add_codec_controls,
 	.unregister_codec = snd_soc_unregister_codec,
 };
@@ -200,14 +200,16 @@ static int oca72xxx_power_on(struct oca72xxx *oca72xxx, char *profile)
 		if (ret < 0) {
 			OCA_DEV_LOGE(oca72xxx->dev, "load profile[%s] failed ",
 				profile);
-			return oca72xxx_power_down(oca72xxx, oca72xxx->prof_off_name);
+			oca72xxx_power_down(oca72xxx, oca72xxx->prof_off_name);
+			return ret;
 		}
 	} else {
 		ret = oca72xxx_dev_default_pwr_on(oca_dev, data_container);
 		if (ret < 0) {
 			OCA_DEV_LOGE(oca72xxx->dev, "load profile[%s] failed ",
 				profile);
-			return oca72xxx_power_down(oca72xxx, oca72xxx->prof_off_name);
+			oca72xxx_power_down(oca72xxx, oca72xxx->prof_off_name);
+			return ret;
 		}
 	}
 
@@ -223,17 +225,28 @@ int oca72xxx_update_profile(struct oca72xxx *oca72xxx, char *profile)
 {
 	int ret = -1;
 
-	OCA_DEV_LOGD(oca72xxx->dev, "load profile[%s] enter", profile);
+	if (!profile)
+		return -EINVAL;
 
-	mutex_lock(&oca72xxx->reg_lock);
+	mutex_lock(&oca72xxx->profile_lock);
 	oca72xxx_monitor_stop(&oca72xxx->monitor);
+	mutex_lock(&oca72xxx->reg_lock);
+	OCA_DEV_LOGD(oca72xxx->dev, "load profile[%s] enter", profile);
+	if (!oca72xxx->acf_info.prof_info.status) {
+		strlcpy(oca72xxx->pending_profile, profile, OCA_PROFILE_STR_MAX);
+		OCA_DEV_LOGI(oca72xxx->dev, "defer profile[%s] until fw loaded", profile);
+		mutex_unlock(&oca72xxx->reg_lock);
+		mutex_unlock(&oca72xxx->profile_lock);
+		return 0;
+	}
 	if (0 == strncmp(profile, oca72xxx->prof_off_name, OCA_PROFILE_STR_MAX)) {
 		ret = oca72xxx_power_down(oca72xxx, profile);
 	} else {
 		ret = oca72xxx_power_down(oca72xxx, oca72xxx->prof_off_name);
 		if (ret < 0) {
 			OCA_DEV_LOGE(oca72xxx->dev, "load profile[%s] failed!", oca72xxx->prof_off_name);
-	        mutex_unlock(&oca72xxx->reg_lock);
+			mutex_unlock(&oca72xxx->reg_lock);
+			mutex_unlock(&oca72xxx->profile_lock);
 			return ret;
 		}
 
@@ -242,6 +255,7 @@ int oca72xxx_update_profile(struct oca72xxx *oca72xxx, char *profile)
 			oca72xxx_monitor_start(&oca72xxx->monitor);
 	}
 	mutex_unlock(&oca72xxx->reg_lock);
+	mutex_unlock(&oca72xxx->profile_lock);
 
 	return ret;
 }
@@ -258,18 +272,37 @@ int oca72xxx_update_profile_esd(struct oca72xxx *oca72xxx, char *profile)
 	return ret;
 }
 
-char *oca72xxx_show_current_profile(int dev_index)
+static struct oca72xxx *oca72xxx_find_by_index(int dev_index)
 {
 	struct list_head *pos = NULL;
 	struct oca72xxx *oca72xxx = NULL;
 
+	mutex_lock(&g_oca72xxx_mutex_lock);
 	list_for_each(pos, &g_oca72xxx_list) {
 		oca72xxx = list_entry(pos, struct oca72xxx, list);
-		if (oca72xxx->dev_index == dev_index) {
-			OCA_DEV_LOGI(oca72xxx->dev, "current profile is [%s]",
-				oca72xxx->current_profile);
-			return oca72xxx->current_profile;
+		if (oca72xxx && oca72xxx->dev_index == dev_index) {
+			mutex_unlock(&g_oca72xxx_mutex_lock);
+			return oca72xxx;
 		}
+	}
+	mutex_unlock(&g_oca72xxx_mutex_lock);
+
+	return NULL;
+}
+
+char *oca72xxx_show_current_profile(int dev_index)
+{
+	struct oca72xxx *oca72xxx = NULL;
+	char *profile = NULL;
+
+	oca72xxx = oca72xxx_find_by_index(dev_index);
+	if (oca72xxx) {
+		mutex_lock(&oca72xxx->reg_lock);
+		profile = oca72xxx->current_profile;
+		OCA_DEV_LOGI(oca72xxx->dev, "current profile is [%s]",
+			profile);
+		mutex_unlock(&oca72xxx->reg_lock);
+		return profile;
 	}
 
 	OCA_LOGE("not found struct oca72xxx, dev_index = [%d]", dev_index);
@@ -279,14 +312,18 @@ EXPORT_SYMBOL(oca72xxx_show_current_profile);
 
 int oca72xxx_get_dev_count(void)
 {
-	printk("oca72xxx_get_dev_count g_oca72xxx_dev_cnt= [%d]",g_oca72xxx_dev_cnt);
-	return g_oca72xxx_dev_cnt;
+	int cnt;
+
+	mutex_lock(&g_oca72xxx_mutex_lock);
+	cnt = g_oca72xxx_dev_cnt;
+	mutex_unlock(&g_oca72xxx_mutex_lock);
+	OCA_LOGD("g_oca72xxx_dev_cnt = [%d]", cnt);
+	return cnt;
 }
 EXPORT_SYMBOL(oca72xxx_get_dev_count);
 
 int oca72xxx_set_profile(int dev_index, char *profile)
 {
-	struct list_head *pos = NULL;
 	struct oca72xxx *oca72xxx = NULL;
 
 	if (!profile) {
@@ -294,19 +331,38 @@ int oca72xxx_set_profile(int dev_index, char *profile)
 		return -EINVAL;
 	}
 
-	list_for_each(pos, &g_oca72xxx_list) {
-		oca72xxx = list_entry(pos, struct oca72xxx, list);
-		if (oca72xxx->dev_index == dev_index) {
-			OCA_DEV_LOGD(oca72xxx->dev, "set dev_index = %d, profile = %s",
-				dev_index, profile);
-			return oca72xxx_update_profile(oca72xxx, profile);
-		}
+	oca72xxx = oca72xxx_find_by_index(dev_index);
+	if (oca72xxx) {
+		OCA_DEV_LOGD(oca72xxx->dev, "set dev_index = %d, profile = %s",
+			dev_index, profile);
+		return oca72xxx_update_profile(oca72xxx, profile);
 	}
 
 	OCA_LOGE("not found struct oca72xxx, dev_index = [%d]", dev_index);
 	return -EINVAL;
 }
 EXPORT_SYMBOL(oca72xxx_set_profile);
+
+int oca72xxx_set_profile_if_present(int dev_index, char *profile)
+{
+	struct oca72xxx *oca72xxx = NULL;
+
+	if (!profile) {
+		OCA_LOGE("profile is NULL");
+		return -EINVAL;
+	}
+
+	oca72xxx = oca72xxx_find_by_index(dev_index);
+	if (!oca72xxx) {
+		OCA_LOGD("skip absent oca72xxx dev_index = [%d]", dev_index);
+		return 0;
+	}
+
+	OCA_DEV_LOGD(oca72xxx->dev, "set dev_index = %d, profile = %s",
+		dev_index, profile);
+	return oca72xxx_update_profile(oca72xxx, profile);
+}
+EXPORT_SYMBOL(oca72xxx_set_profile_if_present);
 
 int oca72xxx_set_profile_by_id(int dev_index, int profile_id)
 {
@@ -328,106 +384,97 @@ EXPORT_SYMBOL(oca72xxx_set_profile_by_id);
 int oca72xxx_set_boost_voltage(int dev_index, int status)
 {
 	int ret = 0;
-	struct list_head *pos = NULL;
 	struct oca72xxx *oca72xxx = NULL;
 	struct oca_voltage_desc *vol_desc = NULL;
 
-	list_for_each(pos, &g_oca72xxx_list) {
-		oca72xxx = list_entry(pos, struct oca72xxx, list);
-		if (oca72xxx == NULL) {
-			OCA_LOGE("struct oca72xxx not ready");
-			return -EINVAL;
-		}
-
-		if (oca72xxx->dev_index == dev_index) {
-			OCA_DEV_LOGD(oca72xxx->dev, "enter, set dev_index = %d, status = %d", dev_index, status);
-			if (0 == strncmp(oca72xxx->current_profile, oca72xxx->prof_off_name,
-				OCA_PROFILE_STR_MAX)) {
-				OCA_DEV_LOGE(oca72xxx->dev, "PA is power down, can not set voltage!");
-				return -EINVAL;
-			}
-
-			vol_desc = &oca72xxx->oca_dev.vol_desc;
-			if (vol_desc->addr == OCA_REG_NONE) {
-				OCA_DEV_LOGI(oca72xxx->dev, "PA unsupport set boost voltage!");
-				return -EINVAL;
-			}
-			if (status == OCA_VOLTAGE_HIGH) {
-				OCA_DEV_LOGI(oca72xxx->dev, "set reg voltage max: 0x%02x = 0x%02x",
-					vol_desc->addr, vol_desc->vol_max);
-				ret = oca72xxx_dev_i2c_write_byte(&oca72xxx->oca_dev,
-					vol_desc->addr, vol_desc->vol_max);
-				if (ret < 0)
-					return ret;
-			} else if (status == OCA_VOLTAGE_LOW) {
-				OCA_DEV_LOGI(oca72xxx->dev, "set reg voltage min: 0x%02x = 0x%02x",
-					vol_desc->addr, vol_desc->vol_min);
-				ret = oca72xxx_dev_i2c_write_byte(&oca72xxx->oca_dev,
-					vol_desc->addr, vol_desc->vol_min);
-				if (ret < 0)
-					return ret;
-			} else {
-				OCA_DEV_LOGE(oca72xxx->dev, "unsupport status: %d", status);
-				return -EINVAL;
-			}
-
-			return 0;
-		}
+	oca72xxx = oca72xxx_find_by_index(dev_index);
+	if (!oca72xxx) {
+		OCA_LOGE("not found struct oca72xxx, dev_index = [%d]", dev_index);
+		return -EINVAL;
 	}
 
-	OCA_LOGE("not found struct oca72xxx, dev_index = [%d]", dev_index);
-	return -EINVAL;
+	mutex_lock(&oca72xxx->reg_lock);
+	OCA_DEV_LOGD(oca72xxx->dev, "enter, set dev_index = %d, status = %d", dev_index, status);
+	if (0 == strncmp(oca72xxx->current_profile, oca72xxx->prof_off_name,
+		OCA_PROFILE_STR_MAX)) {
+		OCA_DEV_LOGE(oca72xxx->dev, "PA is power down, can not set voltage!");
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+
+	vol_desc = &oca72xxx->oca_dev.vol_desc;
+	if (vol_desc->addr == OCA_REG_NONE) {
+		OCA_DEV_LOGI(oca72xxx->dev, "PA unsupport set boost voltage!");
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+	if (status == OCA_VOLTAGE_HIGH) {
+		OCA_DEV_LOGI(oca72xxx->dev, "set reg voltage max: 0x%02x = 0x%02x",
+			vol_desc->addr, vol_desc->vol_max);
+		ret = oca72xxx_dev_i2c_write_byte(&oca72xxx->oca_dev,
+			vol_desc->addr, vol_desc->vol_max);
+	} else if (status == OCA_VOLTAGE_LOW) {
+		OCA_DEV_LOGI(oca72xxx->dev, "set reg voltage min: 0x%02x = 0x%02x",
+			vol_desc->addr, vol_desc->vol_min);
+		ret = oca72xxx_dev_i2c_write_byte(&oca72xxx->oca_dev,
+			vol_desc->addr, vol_desc->vol_min);
+	} else {
+		OCA_DEV_LOGE(oca72xxx->dev, "unsupport status: %d", status);
+		ret = -EINVAL;
+	}
+out_unlock:
+	mutex_unlock(&oca72xxx->reg_lock);
+	return ret;
 }
 EXPORT_SYMBOL(oca72xxx_set_boost_voltage);
 
 int oca72xxx_get_boost_voltage(int dev_index, int *status)
 {
 	int ret = 0;
-	struct list_head *pos = NULL;
 	struct oca72xxx *oca72xxx = NULL;
 	uint8_t reg_voltage_val = 0;
 	struct oca_voltage_desc *vol_desc = NULL;
 
-	list_for_each(pos, &g_oca72xxx_list) {
-		oca72xxx = list_entry(pos, struct oca72xxx, list);
-		if (oca72xxx == NULL) {
-			OCA_LOGE("struct oca72xxx not ready");
-			return -EINVAL;
-		}
+	if (!status)
+		return -EINVAL;
 
-		if (oca72xxx->dev_index == dev_index) {
-			if (0 == strncmp(oca72xxx->current_profile, oca72xxx->prof_off_name,
-				OCA_PROFILE_STR_MAX)) {
-				OCA_DEV_LOGE(oca72xxx->dev, "PA is power down, can not get voltage!");
-				return -EINVAL;
-			}
-
-			vol_desc = &oca72xxx->oca_dev.vol_desc;
-			if (vol_desc->addr == OCA_REG_NONE) {
-				OCA_DEV_LOGI(oca72xxx->dev, "PA unsupport get boost voltage!");
-				return -EINVAL;
-			}
-			ret = oca72xxx_dev_i2c_read_byte(&oca72xxx->oca_dev,
-					vol_desc->addr, &reg_voltage_val);
-				if (ret < 0)
-					return ret;
-
-			if (reg_voltage_val ==  vol_desc->vol_max) {
-				*status = OCA_VOLTAGE_HIGH;
-			} else if (reg_voltage_val ==  vol_desc->vol_min) {
-				*status = OCA_VOLTAGE_LOW;
-			} else {
-				OCA_DEV_LOGE(oca72xxx->dev, "undefined reg val 0x%02x = 0x%02x",
-					vol_desc->addr, reg_voltage_val);
-				return -EINVAL;
-			}
-
-			return 0;
-		}
+	oca72xxx = oca72xxx_find_by_index(dev_index);
+	if (!oca72xxx) {
+		OCA_LOGE("not found struct oca72xxx, dev_index = [%d]", dev_index);
+		return -EINVAL;
 	}
 
-	OCA_LOGE("not found struct oca72xxx, dev_index = [%d]", dev_index);
-	return -EINVAL;
+	mutex_lock(&oca72xxx->reg_lock);
+	if (0 == strncmp(oca72xxx->current_profile, oca72xxx->prof_off_name,
+		OCA_PROFILE_STR_MAX)) {
+		OCA_DEV_LOGE(oca72xxx->dev, "PA is power down, can not get voltage!");
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+
+	vol_desc = &oca72xxx->oca_dev.vol_desc;
+	if (vol_desc->addr == OCA_REG_NONE) {
+		OCA_DEV_LOGI(oca72xxx->dev, "PA unsupport get boost voltage!");
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+	ret = oca72xxx_dev_i2c_read_byte(&oca72xxx->oca_dev,
+			vol_desc->addr, &reg_voltage_val);
+	if (ret < 0)
+		goto out_unlock;
+
+	if (reg_voltage_val ==  vol_desc->vol_max) {
+		*status = OCA_VOLTAGE_HIGH;
+	} else if (reg_voltage_val ==  vol_desc->vol_min) {
+		*status = OCA_VOLTAGE_LOW;
+	} else {
+		OCA_DEV_LOGE(oca72xxx->dev, "undefined reg val 0x%02x = 0x%02x",
+			vol_desc->addr, reg_voltage_val);
+		ret = -EINVAL;
+	}
+out_unlock:
+	mutex_unlock(&oca72xxx->reg_lock);
+	return ret;
 }
 EXPORT_SYMBOL(oca72xxx_get_boost_voltage);
 
@@ -452,11 +499,13 @@ static int oca72xxx_profile_switch_info(struct snd_kcontrol *kcontrol,
 	uinfo->type = SNDRV_CTL_ELEM_TYPE_ENUMERATED;
 	uinfo->count = 1;
 
+	mutex_lock(&oca72xxx->reg_lock);
 	/*make sure have prof */
 	count = oca72xxx_acf_get_profile_count(oca72xxx->dev, &oca72xxx->acf_info);
 	if (count <= 0) {
 		uinfo->value.enumerated.items = 0;
 		OCA_DEV_LOGE(oca72xxx->dev, "get count[%d] failed", count);
+		mutex_unlock(&oca72xxx->reg_lock);
 		return 0;
 	}
 
@@ -471,10 +520,12 @@ static int oca72xxx_profile_switch_info(struct snd_kcontrol *kcontrol,
 	if (profile_name == NULL) {
 		strlcpy(uinfo->value.enumerated.name, "NULL",
 			strlen("NULL") + 1);
+		mutex_unlock(&oca72xxx->reg_lock);
 		return 0;
 	}
 
 	strlcpy(name, profile_name, sizeof(uinfo->value.enumerated.name));
+	mutex_unlock(&oca72xxx->reg_lock);
 
 	return 0;
 }
@@ -484,6 +535,7 @@ static int oca72xxx_profile_switch_put(struct snd_kcontrol *kcontrol,
 {
 	int ret = -1;
 	char *profile_name = NULL;
+	char profile_buf[OCA_PROFILE_STR_MAX] = { 0 };
 	int index = ucontrol->value.integer.value[0];
 	struct oca72xxx *oca72xxx = (struct oca72xxx *)kcontrol->private_value;
 	struct acf_bin_info *acf_info = NULL;
@@ -495,19 +547,23 @@ static int oca72xxx_profile_switch_put(struct snd_kcontrol *kcontrol,
 
 	acf_info = &oca72xxx->acf_info;
 
+	mutex_lock(&oca72xxx->reg_lock);
 	profile_name = oca72xxx_acf_get_prof_name_form_index(oca72xxx->dev, acf_info, index);
 	if (!profile_name) {
 		OCA_DEV_LOGE(oca72xxx->dev, "not found profile name,index=[%d]",
 				index);
+		mutex_unlock(&oca72xxx->reg_lock);
 		return -EINVAL;
 	}
+	snprintf(profile_buf, sizeof(profile_buf), "%s", profile_name);
+	mutex_unlock(&oca72xxx->reg_lock);
 
-	OCA_DEV_LOGI(oca72xxx->dev, "set profile [%s]", profile_name);
+	OCA_DEV_LOGI(oca72xxx->dev, "set profile [%s]", profile_buf);
 
-	ret = oca72xxx_update_profile(oca72xxx, profile_name);
+	ret = oca72xxx_update_profile(oca72xxx, profile_buf);
 	if (ret < 0) {
 		OCA_DEV_LOGE(oca72xxx->dev, "set dev_index[%d] profile failed, profile = %s",
-			oca72xxx->dev_index, profile_name);
+			oca72xxx->dev_index, profile_buf);
 		return ret;
 	}
 
@@ -518,7 +574,6 @@ static int oca72xxx_profile_switch_get(struct snd_kcontrol *kcontrol,
 			struct snd_ctl_elem_value *ucontrol)
 {
 	int index = 0;
-	char *profile;
 	struct oca72xxx *oca72xxx = (struct oca72xxx *)kcontrol->private_value;
 
 	if (oca72xxx == NULL) {
@@ -526,18 +581,22 @@ static int oca72xxx_profile_switch_get(struct snd_kcontrol *kcontrol,
 		return -EINVAL;
 	}
 
+	mutex_lock(&oca72xxx->profile_lock);
+	mutex_lock(&oca72xxx->reg_lock);
 	if (!oca72xxx->current_profile) {
 		OCA_DEV_LOGE(oca72xxx->dev, "profile not init");
+		mutex_unlock(&oca72xxx->reg_lock);
+		mutex_unlock(&oca72xxx->profile_lock);
 		return -EINVAL;
 	}
 
-	profile = oca72xxx->current_profile;
 	OCA_DEV_LOGI(oca72xxx->dev, "current profile:[%s]",
 		oca72xxx->current_profile);
 
-
 	index = oca72xxx_acf_get_prof_index_form_name(oca72xxx->dev,
 		&oca72xxx->acf_info, oca72xxx->current_profile);
+	mutex_unlock(&oca72xxx->reg_lock);
+	mutex_unlock(&oca72xxx->profile_lock);
 	if (index < 0) {
 		OCA_DEV_LOGE(oca72xxx->dev, "get profile index failed");
 		return index;
@@ -623,7 +682,9 @@ static int oca72xxx_monitor_switch_get(struct snd_kcontrol *kcontrol,
 	struct oca72xxx *oca72xxx = (struct oca72xxx *)kcontrol->private_value;
 	struct oca_monitor *oca_monitor = &oca72xxx->monitor;
 
+	mutex_lock(&oca72xxx->reg_lock);
 	ucontrol->value.integer.value[0] = oca_monitor->monitor_hdr.monitor_switch;
+	mutex_unlock(&oca72xxx->reg_lock);
 
 	OCA_DEV_LOGD(oca72xxx->dev, "monitor switch is %ld", ucontrol->value.integer.value[0]);
 	return 0;
@@ -699,38 +760,56 @@ static int oca72xxx_hal_monitor_time_get(struct snd_kcontrol *kcontrol,
 		return -EINVAL;
 	}
 
+	mutex_lock(&oca72xxx->reg_lock);
 	ucontrol->value.integer.value[0] =
 			oca72xxx->monitor.monitor_hdr.monitor_time;
+	mutex_unlock(&oca72xxx->reg_lock);
 
 	OCA_LOGI("get monitor time %ld", ucontrol->value.integer.value[0]);
 
 	return 0;
 }
 
+static void oca72xxx_kcontrol_private_free(struct snd_kcontrol *kcontrol)
+{
+	struct oca72xxx *oca72xxx = (struct oca72xxx *)kcontrol->private_value;
+
+	if (oca72xxx)
+		WRITE_ONCE(oca72xxx->codec, NULL);
+}
+
+static int oca72xxx_add_one_kcontrol(struct oca72xxx *oca72xxx,
+				     oca_snd_soc_codec_t *soc_codec,
+				     const struct snd_kcontrol_new *ncontrol,
+				     bool track_lifetime)
+{
+	struct snd_kcontrol *kctl;
+
+	if (!soc_codec || !soc_codec->card || !soc_codec->card->snd_card)
+		return -EINVAL;
+
+	kctl = snd_soc_cnew(ncontrol, soc_codec, ncontrol->name,
+			    soc_codec->name_prefix);
+	if (!kctl)
+		return -ENOMEM;
+
+	if (track_lifetime)
+		kctl->private_free = oca72xxx_kcontrol_private_free;
+
+	return snd_ctl_add(soc_codec->card->snd_card, kctl);
+}
+
 static int oca72xxx_kcontrol_dynamic_create(struct oca72xxx *oca72xxx,
 						void *codec)
 {
-	struct snd_kcontrol_new *oca72xxx_kcontrol = NULL;
+	struct snd_kcontrol_new oca72xxx_kcontrol[OCA72XXX_PRIVATE_KCONTROL_NUM];
 	oca_snd_soc_codec_t *soc_codec = (oca_snd_soc_codec_t *)codec;
-	char *kctl_name[OCA72XXX_PRIVATE_KCONTROL_NUM];
+	char kctl_name[OCA72XXX_PRIVATE_KCONTROL_NUM][OCA_NAME_BUF_MAX];
 	int kcontrol_num = OCA72XXX_PRIVATE_KCONTROL_NUM;
-	int ret = -1;
+	int i, ret = -1;
 
 	OCA_DEV_LOGD(oca72xxx->dev, "enter");
-	oca72xxx->codec = soc_codec;
-
-	oca72xxx_kcontrol = devm_kzalloc(oca72xxx->dev,
-			sizeof(struct snd_kcontrol_new) * kcontrol_num,
-			GFP_KERNEL);
-	if (oca72xxx_kcontrol == NULL) {
-		OCA_DEV_LOGE(oca72xxx->dev, "oca72xxx_kcontrol devm_kzalloc failed");
-		return -ENOMEM;
-	}
-
-	kctl_name[0] = devm_kzalloc(oca72xxx->dev, OCA_NAME_BUF_MAX,
-			GFP_KERNEL);
-	if (kctl_name[0] == NULL)
-		return -ENOMEM;
+	memset(oca72xxx_kcontrol, 0, sizeof(oca72xxx_kcontrol));
 
 	snprintf(kctl_name[0], OCA_NAME_BUF_MAX, "oca72xxx_profile_switch_%d",
 			oca72xxx->dev_index);
@@ -742,11 +821,6 @@ static int oca72xxx_kcontrol_dynamic_create(struct oca72xxx *oca72xxx,
 	oca72xxx_kcontrol[0].put = oca72xxx_profile_switch_put;
 	oca72xxx_kcontrol[0].private_value = (unsigned long)oca72xxx;
 
-	kctl_name[1] = devm_kzalloc(oca72xxx->codec->dev, OCA_NAME_BUF_MAX,
-			GFP_KERNEL);
-	if (kctl_name[1] == NULL)
-		return -ENOMEM;
-
 	snprintf(kctl_name[1], OCA_NAME_BUF_MAX, "oca72xxx_vmax_get_%d",
 			oca72xxx->dev_index);
 
@@ -756,11 +830,6 @@ static int oca72xxx_kcontrol_dynamic_create(struct oca72xxx *oca72xxx,
 	oca72xxx_kcontrol[1].info = oca72xxx_vmax_get_info;
 	oca72xxx_kcontrol[1].get = oca72xxx_vmax_get;
 	oca72xxx_kcontrol[1].private_value = (unsigned long)oca72xxx;
-
-	kctl_name[2] = devm_kzalloc(oca72xxx->codec->dev, OCA_NAME_BUF_MAX,
-			GFP_KERNEL);
-	if (kctl_name[2] == NULL)
-		return -ENOMEM;
 
 	snprintf(kctl_name[2], OCA_NAME_BUF_MAX, "oca72xxx_monitor_switch_%d",
 			oca72xxx->dev_index);
@@ -772,12 +841,18 @@ static int oca72xxx_kcontrol_dynamic_create(struct oca72xxx *oca72xxx,
 	oca72xxx_kcontrol[2].put = oca72xxx_monitor_switch_put;
 	oca72xxx_kcontrol[2].private_value = (unsigned long)oca72xxx;
 
-	ret = oca_componet_codec_ops.add_codec_controls(oca72xxx->codec,
-				oca72xxx_kcontrol, kcontrol_num);
-	if (ret < 0) {
-		OCA_DEV_LOGE(oca72xxx->dev, "add codec controls failed, ret = %d",
-			ret);
-		return ret;
+	WRITE_ONCE(oca72xxx->codec, soc_codec);
+	for (i = 0; i < kcontrol_num; i++) {
+		ret = oca72xxx_add_one_kcontrol(oca72xxx, soc_codec,
+						&oca72xxx_kcontrol[i], i == 0);
+		if (ret < 0) {
+			if (i == 0)
+				WRITE_ONCE(oca72xxx->codec, NULL);
+			OCA_DEV_LOGE(oca72xxx->dev,
+				"add codec control[%d] failed, ret = %d",
+				i, ret);
+			return ret;
+		}
 	}
 
 	OCA_DEV_LOGI(oca72xxx->dev, "add codec controls[%s,%s,%s]",
@@ -791,27 +866,14 @@ static int oca72xxx_kcontrol_dynamic_create(struct oca72xxx *oca72xxx,
 static int oca72xxx_public_kcontrol_create(struct oca72xxx *oca72xxx,
 						void *codec)
 {
-	struct snd_kcontrol_new *oca72xxx_kcontrol = NULL;
+	struct snd_kcontrol_new oca72xxx_kcontrol[OCA72XXX_PUBLIC_KCONTROL_NUM];
 	oca_snd_soc_codec_t *soc_codec = (oca_snd_soc_codec_t *)codec;
-	char *kctl_name[OCA72XXX_PUBLIC_KCONTROL_NUM];
+	char kctl_name[OCA72XXX_PUBLIC_KCONTROL_NUM][OCA_NAME_BUF_MAX];
 	int kcontrol_num = OCA72XXX_PUBLIC_KCONTROL_NUM;
-	int ret = -1;
+	int i, ret = -1;
 
 	OCA_DEV_LOGD(oca72xxx->dev, "enter");
-	oca72xxx->codec = soc_codec;
-
-	oca72xxx_kcontrol = devm_kzalloc(oca72xxx->dev,
-			sizeof(struct snd_kcontrol_new) * kcontrol_num,
-			GFP_KERNEL);
-	if (oca72xxx_kcontrol == NULL) {
-		OCA_DEV_LOGE(oca72xxx->dev, "oca72xxx_kcontrol devm_kzalloc failed");
-		return -ENOMEM;
-	}
-
-	kctl_name[0] = devm_kzalloc(oca72xxx->dev, OCA_NAME_BUF_MAX,
-			GFP_KERNEL);
-	if (kctl_name[0] == NULL)
-		return -ENOMEM;
+	memset(oca72xxx_kcontrol, 0, sizeof(oca72xxx_kcontrol));
 
 	snprintf(kctl_name[0], OCA_NAME_BUF_MAX, "oca72xxx_spin_switch");
 
@@ -822,12 +884,6 @@ static int oca72xxx_public_kcontrol_create(struct oca72xxx *oca72xxx,
 	oca72xxx_kcontrol[0].put = oca72xxx_spin_switch_put;
 	oca72xxx_kcontrol[0].private_value = (unsigned long)oca72xxx;
 
-
-	kctl_name[1] = devm_kzalloc(oca72xxx->dev, OCA_NAME_BUF_MAX,
-			GFP_KERNEL);
-	if (kctl_name[1] == NULL)
-		return -ENOMEM;
-
 	snprintf(kctl_name[1], OCA_NAME_BUF_MAX, "oca72xxx_hal_monitor_time");
 
 	oca72xxx_kcontrol[1].name = kctl_name[1];
@@ -837,13 +893,15 @@ static int oca72xxx_public_kcontrol_create(struct oca72xxx *oca72xxx,
 	oca72xxx_kcontrol[1].get = oca72xxx_hal_monitor_time_get;
 	oca72xxx_kcontrol[1].private_value = (unsigned long)oca72xxx;
 
-
-	ret = oca_componet_codec_ops.add_codec_controls(oca72xxx->codec,
-				oca72xxx_kcontrol, kcontrol_num);
-	if (ret < 0) {
-		OCA_DEV_LOGE(oca72xxx->dev, "add codec controls failed, ret = %d",
-			ret);
-		return ret;
+	for (i = 0; i < kcontrol_num; i++) {
+		ret = oca72xxx_add_one_kcontrol(oca72xxx, soc_codec,
+						&oca72xxx_kcontrol[i], false);
+		if (ret < 0) {
+			OCA_DEV_LOGE(oca72xxx->dev,
+				"add public codec control[%d] failed, ret = %d",
+				i, ret);
+			return ret;
+		}
 	}
 
 	OCA_DEV_LOGI(oca72xxx->dev, "add public codec controls[%s]",
@@ -857,26 +915,93 @@ static int oca72xxx_public_kcontrol_create(struct oca72xxx *oca72xxx,
  *oca72xxx kcontrol create
  *
  ****************************************************************************/
+static void oca72xxx_remove_kcontrol_by_name(struct snd_card *card,
+					     const char *name_prefix,
+					     const char *name)
+{
+	struct snd_ctl_elem_id id;
+
+	memset(&id, 0, sizeof(id));
+	id.iface = SNDRV_CTL_ELEM_IFACE_MIXER;
+	if (name_prefix)
+		snprintf(id.name, sizeof(id.name), "%s %s", name_prefix, name);
+	else
+		snprintf(id.name, sizeof(id.name), "%s", name);
+	snd_ctl_remove_id(card, &id);
+}
+
+static void oca72xxx_kcontrol_remove(struct oca72xxx *oca72xxx)
+{
+	oca_snd_soc_codec_t *soc_codec = READ_ONCE(oca72xxx->codec);
+	struct snd_card *card;
+	const char *prefix;
+	char kctl_name[OCA_NAME_BUF_MAX];
+
+	if (!soc_codec || !soc_codec->card || !soc_codec->card->snd_card)
+		return;
+
+	card = soc_codec->card->snd_card;
+	prefix = soc_codec->name_prefix;
+
+	snprintf(kctl_name, sizeof(kctl_name), "oca72xxx_profile_switch_%d",
+		 oca72xxx->dev_index);
+	oca72xxx_remove_kcontrol_by_name(card, prefix, kctl_name);
+
+	snprintf(kctl_name, sizeof(kctl_name), "oca72xxx_vmax_get_%d",
+		 oca72xxx->dev_index);
+	oca72xxx_remove_kcontrol_by_name(card, prefix, kctl_name);
+
+	snprintf(kctl_name, sizeof(kctl_name), "oca72xxx_monitor_switch_%d",
+		 oca72xxx->dev_index);
+	oca72xxx_remove_kcontrol_by_name(card, prefix, kctl_name);
+
+	if (oca72xxx->dev_index == 0) {
+		oca72xxx_remove_kcontrol_by_name(card, prefix,
+						 "oca72xxx_spin_switch");
+		oca72xxx_remove_kcontrol_by_name(card, prefix,
+						 "oca72xxx_hal_monitor_time");
+	}
+}
+
+#define OCA72XXX_MAX_DEVS 8
+
 int oca72xxx_add_codec_controls(void *codec)
 {
 	struct list_head *pos = NULL;
+	struct oca72xxx *devs[OCA72XXX_MAX_DEVS];
 	struct oca72xxx *oca72xxx = NULL;
-	int ret = -1;
+	int count = 0, i = 0, ret = 0;
 
+	mutex_lock(&g_oca72xxx_mutex_lock);
 	list_for_each(pos, &g_oca72xxx_list) {
-		oca72xxx = list_entry(pos, struct oca72xxx, list);
+		if (count >= OCA72XXX_MAX_DEVS)
+			break;
+		devs[count++] = list_entry(pos, struct oca72xxx, list);
+	}
+	mutex_unlock(&g_oca72xxx_mutex_lock);
+
+	for (i = 0; i < count; i++) {
+		oca72xxx = devs[i];
 		ret = oca72xxx_kcontrol_dynamic_create(oca72xxx, codec);
 		if (ret < 0)
-			return ret;
+			goto err_rollback;
 
 		if (oca72xxx->dev_index == 0) {
 			ret = oca72xxx_public_kcontrol_create(oca72xxx, codec);
 			if (ret < 0)
-				return ret;
+				goto err_rollback;
 		}
 	}
 
 	return 0;
+
+err_rollback:
+	while (i >= 0) {
+		oca72xxx_kcontrol_remove(devs[i]);
+		WRITE_ONCE(devs[i]->codec, NULL);
+		i--;
+	}
+	return ret;
 }
 EXPORT_SYMBOL(oca72xxx_add_codec_controls);
 
@@ -928,11 +1053,10 @@ static void oca72xxx_fw_load_work(struct work_struct *work)
 			acf_info->load_count = 0;
 		} else {
 			acf_info->load_count++;
-			/* sleep 1s */
-			msleep(1000);
 			OCA_DEV_LOGD(oca72xxx->dev, "load [%s] try [%d]!",
 						oca72xxx->fw_name, acf_info->load_count);
-			oca72xxx_fw_load_work(work);
+			schedule_delayed_work(&oca72xxx->fw_load_work,
+					      msecs_to_jiffies(1000));
 		}
 		return;
 	}
@@ -940,6 +1064,7 @@ static void oca72xxx_fw_load_work(struct work_struct *work)
 	OCA_DEV_LOGD(oca72xxx->dev, "loaded %s - size: %zu",
 		oca72xxx->fw_name, (cont ? cont->size : 0));
 
+	mutex_lock(&oca72xxx->profile_lock);
 	mutex_lock(&oca72xxx->reg_lock);
 	acf_info->fw_data = vmalloc(cont->size);
 	if (!acf_info->fw_data) {
@@ -953,6 +1078,7 @@ static void oca72xxx_fw_load_work(struct work_struct *work)
 	ret = oca72xxx_acf_parse(oca72xxx->dev, &oca72xxx->acf_info);
 	if (ret < 0) {
 		OCA_DEV_LOGE(oca72xxx->dev, "fw_data parse failed");
+		oca72xxx_fw_cfg_free(oca72xxx);
 		goto exit_acf_parse_failed;
 	}
 
@@ -962,10 +1088,19 @@ static void oca72xxx_fw_load_work(struct work_struct *work)
 		goto exit_acf_parse_failed;
 	}
 	OCA_DEV_LOGI(oca72xxx->dev, "acf parse succeed");
+	if (oca72xxx->pending_profile[0] != '\0') {
+		if (strncmp(oca72xxx->pending_profile, oca72xxx->prof_off_name,
+			    OCA_PROFILE_STR_MAX) != 0) {
+			if (!oca72xxx_power_on(oca72xxx, oca72xxx->pending_profile))
+				oca72xxx_monitor_start(&oca72xxx->monitor);
+		}
+		oca72xxx->pending_profile[0] = '\0';
+	}
 
 exit_acf_parse_failed:
 exit_vmalloc_failed:
 	mutex_unlock(&oca72xxx->reg_lock);
+	mutex_unlock(&oca72xxx->profile_lock);
 	release_firmware(cont);
 }
 
@@ -977,7 +1112,9 @@ static void oca72xxx_fw_load_init(struct oca72xxx *oca72xxx)
 	int cfg_timer_val = 0;
 #endif
 	OCA_DEV_LOGI(oca72xxx->dev, "enter");
-	snprintf(oca72xxx->fw_name, OCA72XXX_FW_NAME_MAX, "%s", OCA72XXX_FW_BIN_NAME);
+	if (oca72xxx->fw_name[0] == '\0')
+		strlcpy(oca72xxx->fw_name, OCA72XXX_FW_BIN_NAME,
+			OCA72XXX_FW_NAME_MAX);
 	oca72xxx_acf_init(&oca72xxx->oca_dev, &oca72xxx->acf_info, oca72xxx->dev_index);
 
 	INIT_DELAYED_WORK(&oca72xxx->fw_load_work, oca72xxx_fw_load_work);
@@ -1062,9 +1199,13 @@ static ssize_t oca72xxx_attr_get_profile(struct device *dev,
 	struct oca72xxx *oca72xxx = dev_get_drvdata(dev);
 	struct oca_prof_info *prof_info = &oca72xxx->acf_info.prof_info;
 
+	mutex_lock(&oca72xxx->profile_lock);
+	mutex_lock(&oca72xxx->reg_lock);
 	if (!prof_info->status) {
 		len += snprintf(buf + len, PAGE_SIZE - len,
 				"profile_cfg not load\n");
+		mutex_unlock(&oca72xxx->reg_lock);
+		mutex_unlock(&oca72xxx->profile_lock);
 		return len;
 	}
 
@@ -1079,6 +1220,8 @@ static ssize_t oca72xxx_attr_get_profile(struct device *dev,
 			len += snprintf(buf + len, PAGE_SIZE - len,
 				" %s\n", prof_info->prof_name_list[i]);
 	}
+	mutex_unlock(&oca72xxx->reg_lock);
+	mutex_unlock(&oca72xxx->profile_lock);
 
 	return len;
 }
@@ -1091,13 +1234,13 @@ static ssize_t oca72xxx_attr_set_profile(struct device *dev,
 	int ret = 0;
 	struct oca72xxx *oca72xxx = dev_get_drvdata(dev);
 
-	if (strlen(buf) > OCA_PROFILE_STR_MAX) {
+	if (len >= OCA_PROFILE_STR_MAX || strlen(buf) >= OCA_PROFILE_STR_MAX) {
 		OCA_DEV_LOGE(oca72xxx->dev, "input profile_str_len is out of max[%d]",
 				OCA_PROFILE_STR_MAX);
 		return -EINVAL;
 	}
 
-	if (sscanf(buf, "%s", profile) == 1) {
+	if (sscanf(buf, "%31s", profile) == 1) {
 		OCA_DEV_LOGD(oca72xxx->dev, "set profile [%s]", profile);
 		ret = oca72xxx_update_profile(oca72xxx, profile);
 		if (ret < 0) {
@@ -1192,13 +1335,12 @@ int oca72xxx_ocarw_write(struct oca72xxx *oca72xxx,
 			OCA_DEV_LOGE(oca72xxx->dev, "sscanf failed,ret=%d", ret);
 			vfree(data_buf);
 			data_buf = NULL;
-			return ret;
+			return -EINVAL;
 		}
 		reg_data[i] = temp_data;
 		OCA_DEV_LOGD(oca72xxx->dev, "[%d] : 0x%02x", i, reg_data[i]);
 	}
 
-	mutex_lock(&oca72xxx->reg_lock);
 	ret = i2c_master_send(oca72xxx->oca_dev.i2c, data_buf, buf_len);
 	if (ret < 0) {
 		OCA_DEV_LOGE(oca72xxx->dev, "write failed");
@@ -1206,7 +1348,6 @@ int oca72xxx_ocarw_write(struct oca72xxx *oca72xxx,
 		data_buf = NULL;
 		return -EFAULT;
 	}
-	mutex_unlock(&oca72xxx->reg_lock);
 
 	vfree(data_buf);
 	data_buf = NULL;
@@ -1218,15 +1359,18 @@ int oca72xxx_ocarw_write(struct oca72xxx *oca72xxx,
 static int oca72xxx_ocarw_data_check(struct oca72xxx *oca72xxx,
 			int *data, size_t count)
 {
-	struct oca_i2c_packet *packet = &oca72xxx->i2c_packet;
 	int req_data_len = 0;
 	int act_data_len = 0;
 	int data_str_size = 0;
 
 	if ((data[OCARW_HDR_ADDR_BYTES] != OCARW_ADDR_BYTES) ||
-		(data[OCARW_HDR_DATA_BYTES] != OCARW_DATA_BYTES)) {
-		OCA_DEV_LOGE(oca72xxx->dev, "addr_bytes [%d] or data_bytes [%d] unsupport",
-			data[OCARW_HDR_ADDR_BYTES], data[OCARW_HDR_DATA_BYTES]);
+		(data[OCARW_HDR_DATA_BYTES] != OCARW_DATA_BYTES) ||
+		(data[OCARW_HDR_REG_NUM] <= 0) ||
+		(data[OCARW_HDR_WR_FLAG] != OCARW_FLAG_WRITE &&
+		 data[OCARW_HDR_WR_FLAG] != OCARW_FLAG_READ)) {
+		OCA_DEV_LOGE(oca72xxx->dev, "addr_bytes [%d], data_bytes [%d], reg_num [%d] or wr_flag [%d] unsupport",
+			data[OCARW_HDR_ADDR_BYTES], data[OCARW_HDR_DATA_BYTES],
+			data[OCARW_HDR_REG_NUM], data[OCARW_HDR_WR_FLAG]);
 		return -EINVAL;
 	}
 
@@ -1238,7 +1382,7 @@ static int oca72xxx_ocarw_data_check(struct oca72xxx *oca72xxx,
 	/* There is a comma(,) or space between each piece of data */
 	if (data[OCARW_HDR_WR_FLAG] == OCARW_FLAG_WRITE) {
 		/*ag:0x00 0x01 0x01 0x01 0x01 0x00\x0a*/
-		req_data_len = (data_str_size + 1) * packet->reg_num;
+		req_data_len = (data_str_size + 1) * data[OCARW_HDR_REG_NUM];
 		if (req_data_len > act_data_len) {
 			OCA_DEV_LOGE(oca72xxx->dev, "data_len checkfailed,requeset data_len [%d],actaul data_len [%d]",
 				req_data_len, act_data_len);
@@ -1262,12 +1406,13 @@ static int oca72xxx_ocarw_parse_buf(struct oca72xxx *oca72xxx,
 		&data[OCARW_HDR_DATA_BYTES], &data[OCARW_HDR_REG_NUM],
 		&data[OCARW_HDR_REG_ADDR]) == 5) {
 
-		packet->reg_addr = data[OCARW_HDR_REG_ADDR];
-		packet->reg_num = data[OCARW_HDR_REG_NUM];
-		*wr_status = data[OCARW_HDR_WR_FLAG];
 		ret = oca72xxx_ocarw_data_check(oca72xxx, data, count);
 		if (ret < 0)
 			return ret;
+
+		packet->reg_addr = data[OCARW_HDR_REG_ADDR];
+		packet->reg_num = data[OCARW_HDR_REG_NUM];
+		*wr_status = data[OCARW_HDR_WR_FLAG];
 
 		return 0;
 	}
@@ -1291,16 +1436,21 @@ static ssize_t oca72xxx_attr_ocarw_store(struct device *dev,
 	}
 
 	OCA_DEV_LOGI(oca72xxx->dev, "string:[%s],count=%ld", buf, (u_long)count);
+	mutex_lock(&oca72xxx->reg_lock);
 	ret = oca72xxx_ocarw_parse_buf(oca72xxx, buf, count, &wr_status);
 	if (ret < 0) {
 		OCA_DEV_LOGE(oca72xxx->dev, "can not parse string");
+		mutex_unlock(&oca72xxx->reg_lock);
 		return ret;
 	}
 
 	if (wr_status == OCARW_FLAG_WRITE) {
+		packet->status = OCARW_I2C_ST_NONE;
 		ret = oca72xxx_ocarw_write(oca72xxx, buf, count);
-		if (ret < 0)
+		if (ret < 0) {
+			mutex_unlock(&oca72xxx->reg_lock);
 			return ret;
+		}
 	} else if (wr_status == OCARW_FLAG_READ) {
 		packet->status = OCARW_I2C_ST_READ;
 		OCA_DEV_LOGI(oca72xxx->dev, "read_cmd:reg_addr[0x%02x], reg_num[%d]",
@@ -1308,8 +1458,10 @@ static ssize_t oca72xxx_attr_ocarw_store(struct device *dev,
 	} else {
 		OCA_DEV_LOGE(oca72xxx->dev, "please check str format, unsupport read_write_status: %d",
 			wr_status);
+		mutex_unlock(&oca72xxx->reg_lock);
 		return -EINVAL;
 	}
+	mutex_unlock(&oca72xxx->reg_lock);
 
 	return count;
 }
@@ -1319,27 +1471,34 @@ static ssize_t oca72xxx_attr_ocarw_show(struct device *dev,
 {
 	struct oca72xxx *oca72xxx = dev_get_drvdata(dev);
 	struct oca_i2c_packet *packet = &oca72xxx->i2c_packet;
+	unsigned int reg_addr = 0, reg_num = 0;
 	int data_len = 0;
 	size_t len = 0;
 	int ret = -1, i = 0;
 	char *reg_data = NULL;
 
-	if (packet->status != OCARW_I2C_ST_READ) {
-		OCA_DEV_LOGE(oca72xxx->dev, "please write read cmd first");
+	mutex_lock(&oca72xxx->reg_lock);
+	if (packet->status != OCARW_I2C_ST_READ || packet->reg_num == 0) {
+		OCA_DEV_LOGE(oca72xxx->dev, "please write valid read cmd first");
+		mutex_unlock(&oca72xxx->reg_lock);
 		return -EINVAL;
 	}
 
-	data_len = OCARW_DATA_BYTES * packet->reg_num;
+	reg_addr = packet->reg_addr;
+	reg_num = packet->reg_num;
+	data_len = OCARW_DATA_BYTES * reg_num;
 	reg_data = (char *)vmalloc(data_len);
 	if (reg_data == NULL) {
 		OCA_DEV_LOGE(oca72xxx->dev, "memory alloc failed");
+		packet->status = OCARW_I2C_ST_NONE;
 		ret = -EINVAL;
+		mutex_unlock(&oca72xxx->reg_lock);
 		goto exit;
 	}
 
-	mutex_lock(&oca72xxx->reg_lock);
-	ret = oca72xxx_dev_i2c_read_msg(&oca72xxx->oca_dev, packet->reg_addr,
+	ret = oca72xxx_dev_i2c_read_msg(&oca72xxx->oca_dev, reg_addr,
 				(char *)reg_data, data_len);
+	packet->status = OCARW_I2C_ST_NONE;
 	if (ret < 0) {
 		ret = -EFAULT;
 		mutex_unlock(&oca72xxx->reg_lock);
@@ -1347,8 +1506,8 @@ static ssize_t oca72xxx_attr_ocarw_show(struct device *dev,
 	}
 	mutex_unlock(&oca72xxx->reg_lock);
 
-	OCA_DEV_LOGI(oca72xxx->dev, "reg_addr 0x%02x, reg_num %d",
-		packet->reg_addr, packet->reg_num);
+	OCA_DEV_LOGI(oca72xxx->dev, "reg_addr 0x%02x, reg_num %u",
+		reg_addr, reg_num);
 
 	for (i = 0; i < data_len; i++) {
 		len += snprintf(buf + len, PAGE_SIZE - len,
@@ -1363,7 +1522,6 @@ exit:
 		vfree(reg_data);
 		reg_data = NULL;
 	}
-	packet->status = OCARW_I2C_ST_NONE;
 	return ret;
 }
 
@@ -1412,13 +1570,16 @@ int oca72xxx_dtsi_dev_index_check(struct oca72xxx *cur_oca72xxx)
 	struct list_head *pos = NULL;
 	struct oca72xxx *list_oca72xxx = NULL;
 
+	mutex_lock(&g_oca72xxx_mutex_lock);
 	list_for_each(pos, &g_oca72xxx_list) {
 		list_oca72xxx = list_entry(pos, struct oca72xxx, list);
 		if (list_oca72xxx->dev_index == cur_oca72xxx->dev_index) {
 			OCA_DEV_LOGE(cur_oca72xxx->dev, "dev_index has already existing,check failed");
+			mutex_unlock(&g_oca72xxx_mutex_lock);
 			return -EINVAL;
 		}
 	}
+	mutex_unlock(&g_oca72xxx_mutex_lock);
 
 	return 0;
 }
@@ -1477,6 +1638,23 @@ static int oca72xxx_dtsi_parse(struct oca72xxx *oca72xxx,
 				vol_desc->vol_min);
 	}
 
+	{
+		const char *fw_name = NULL;
+
+		if (!of_property_read_string(dev_node, "ocs,fw-name", &fw_name)) {
+			if (fw_name[0] == '\0' ||
+			    strlen(fw_name) >= OCA72XXX_FW_NAME_MAX ||
+			    strchr(fw_name, '/')) {
+				OCA_DEV_LOGE(oca72xxx->dev,
+					"invalid ocs,fw-name=[%s]", fw_name);
+				return -EINVAL;
+			}
+			strlcpy(oca72xxx->fw_name, fw_name, OCA72XXX_FW_NAME_MAX);
+			OCA_DEV_LOGI(oca72xxx->dev, "parse ocs,fw-name=[%s]",
+				oca72xxx->fw_name);
+		}
+	}
+
 	oca72xxx_device_parse_port_id_dt(&oca72xxx->oca_dev);
 	oca72xxx_device_parse_topo_id_dt(&oca72xxx->oca_dev);
 
@@ -1505,8 +1683,11 @@ static struct oca72xxx *oca72xxx_malloc_init(struct i2c_client *client)
 	oca72xxx->oca_dev.hwen_status = OCA_DEV_HWEN_INVALID;
 	oca72xxx->off_bin_status = OCA72XXX_NO_OFF_BIN;
 	oca72xxx->codec = NULL;
+	strlcpy(oca72xxx->fw_name, OCA72XXX_FW_BIN_NAME, OCA72XXX_FW_NAME_MAX);
+	snprintf(oca72xxx->prof_off_name, OCA_PROFILE_STR_MAX, "%s", "Off");
 	oca72xxx->current_profile = oca72xxx->prof_off_name;
 
+	mutex_init(&oca72xxx->profile_lock);
 	mutex_init(&oca72xxx->reg_lock);
 
 	OCA_DEV_LOGI(&client->dev, "struct oca72xxx devm_kzalloc and init down");
@@ -1557,11 +1738,11 @@ static int oca72xxx_i2c_probe(struct i2c_client *client,
 	if (ret < 0)
 		OCA_DEV_LOGE(oca72xxx->dev, "failed to create sysfs nodes, will not allowed to use");
 
-	/* cfg_load init */
-	oca72xxx_fw_load_init(oca72xxx);
-
 	/*monitor init*/
 	oca72xxx_monitor_init(oca72xxx->dev, &oca72xxx->monitor, dev_node);
+
+	/* cfg_load init */
+	oca72xxx_fw_load_init(oca72xxx);
 
 	/*add device to total list */
 	mutex_lock(&g_oca72xxx_mutex_lock);
@@ -1591,20 +1772,28 @@ static int oca72xxx_i2c_remove(struct i2c_client *client)
 {
 	struct oca72xxx *oca72xxx = i2c_get_clientdata(client);
 
-	if (gpio_is_valid(oca72xxx->oca_dev.rst_gpio))
-		devm_gpio_free(&client->dev, oca72xxx->oca_dev.rst_gpio);
-
-	oca72xxx_monitor_exit(&oca72xxx->monitor);
-
-	/*rm attr node*/
-	sysfs_remove_group(&oca72xxx->dev->kobj, &oca72xxx_attribute_group);
-
-	oca72xxx_fw_cfg_free(oca72xxx);
-
 	mutex_lock(&g_oca72xxx_mutex_lock);
 	g_oca72xxx_dev_cnt--;
 	list_del(&oca72xxx->list);
 	mutex_unlock(&g_oca72xxx_mutex_lock);
+
+	oca72xxx_kcontrol_remove(oca72xxx);
+
+	/*rm attr node*/
+	sysfs_remove_group(&oca72xxx->dev->kobj, &oca72xxx_attribute_group);
+
+	cancel_delayed_work_sync(&oca72xxx->fw_load_work);
+	oca72xxx_monitor_exit(&oca72xxx->monitor);
+
+	mutex_lock(&oca72xxx->profile_lock);
+	mutex_lock(&oca72xxx->reg_lock);
+	oca72xxx_power_down(oca72xxx, oca72xxx->prof_off_name);
+	oca72xxx_fw_cfg_free(oca72xxx);
+	mutex_unlock(&oca72xxx->reg_lock);
+	mutex_unlock(&oca72xxx->profile_lock);
+
+	if (gpio_is_valid(oca72xxx->oca_dev.rst_gpio))
+		devm_gpio_free(&client->dev, oca72xxx->oca_dev.rst_gpio);
 
 	devm_kfree(&client->dev, oca72xxx);
 	oca72xxx = NULL;
@@ -1618,8 +1807,15 @@ static void oca72xxx_i2c_shutdown(struct i2c_client *client)
 
 	OCA_DEV_LOGI(&client->dev, "enter");
 
+	cancel_delayed_work_sync(&oca72xxx->fw_load_work);
+
 	/*soft and hw power off*/
-	oca72xxx_update_profile(oca72xxx, oca72xxx->prof_off_name);
+	mutex_lock(&oca72xxx->profile_lock);
+	oca72xxx_monitor_stop(&oca72xxx->monitor);
+	mutex_lock(&oca72xxx->reg_lock);
+	oca72xxx_power_down(oca72xxx, oca72xxx->prof_off_name);
+	mutex_unlock(&oca72xxx->reg_lock);
+	mutex_unlock(&oca72xxx->profile_lock);
 }
 
 
@@ -1630,6 +1826,7 @@ static const struct i2c_device_id oca72xxx_i2c_id[] = {
 
 static const struct of_device_id extpa_of_match[] = {
 	{.compatible = "mediatek,k9_pa"},
+	{.compatible = "ocs,oca72xxx_pa"},
 	{},
 };
 
@@ -1638,6 +1835,7 @@ static struct i2c_driver oca72xxx_i2c_driver = {
 		.owner = THIS_MODULE,
 		.name = OCA72XXX_I2C_NAME,
 		.of_match_table = extpa_of_match,
+		.suppress_bind_attrs = true,
 		},
 	.probe = oca72xxx_i2c_probe,
 	.remove = oca72xxx_i2c_remove,

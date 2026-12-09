@@ -531,6 +531,10 @@
 	vbus-current = <0>;
 };
 
+&sound {
+	mediatek,spk-lr-swap;
+};
+
 &i2c3 {
 /* K9 PA Settings */
 	oca72xxx_pa@58 {
@@ -538,6 +542,7 @@
 		reg = <0x58>;
 	/*	reset-gpio = <&pio 106 0>;*/
 		dev_index = < 1 >;
+		ocs,fw-name = "ocs72xxx_p26_cf.bin";
 		status = "okay";
 	};
 	oca72xxx_pa@5b {
@@ -546,6 +551,7 @@
 		/*	reset-gpio = <&pio 107 0>;*/
 		dev_index = < 0 >;
 		/*第 2 个 PA dev_index 为 1*/
+		ocs,fw-name = "ocs72xxx_p26_cf.bin";
 		status = "okay";
 	};
 	
@@ -568,7 +574,7 @@
 		reg = <0x58>;
 		//reset-gpio = <&pio 106 0>;
 		dev_index = < 0 >;
-		status = "okay";
+		status = "disabled";
 	};
 	upm6922_chg:upm6922@6B {
 		status = "okay";
