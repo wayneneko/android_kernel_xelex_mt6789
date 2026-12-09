@@ -9,6 +9,9 @@
 #ifndef _MT6358_H_
 #define _MT6358_H_
 
+#include <linux/mutex.h>
+#include <linux/types.h>
+
 /*************Register Bit Define*************/
 #define MT6358_TOP0_ID                       0x0
 #define MT6358_SMT_CON1                      0x30
@@ -3794,6 +3797,10 @@ struct mt6358_priv {
 	int vow_dmic_lp;
 
 	int pull_down_stay_enable;
+
+	struct mutex lr_swap_lock;
+	bool dl_lr_swap;
+	bool dl_lr_swap_configured;
 };
 
 /* dl pga gain */
@@ -3850,6 +3857,7 @@ int mt6358_set_codec_ops(struct snd_soc_component *cmpnt,
 			 struct mt6358_codec_ops *ops);
 int mt6358_set_mtkaif_protocol(struct snd_soc_component *cmpnt,
 			       int mtkaif_protocol);
+int mt6358_set_dl_lr_swap(struct snd_soc_component *cmpnt, bool swap);
 int mt6358_mtkaif_calibration_enable(struct snd_soc_component *cmpnt);
 int mt6358_mtkaif_calibration_disable(struct snd_soc_component *cmpnt);
 int mt6358_set_mtkaif_calibration_phase(struct snd_soc_component *cmpnt,

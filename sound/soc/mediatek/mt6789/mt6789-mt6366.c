@@ -30,6 +30,7 @@
 #if IS_ENABLED(CONFIG_SND_SOC_OCA72XXX)
 extern int oca72xxx_add_codec_controls(void *codec);
 extern int oca72xxx_set_profile(int dev_index, char *profile);
+extern int oca72xxx_set_profile_if_present(int dev_index, char *profile);
 extern int oca72xxx_get_dev_count(void);
 
 static char *oca_profile[] = {"Music", "Off"};/*oca72xxx_acf.bin 文件中配置场景*/
@@ -95,43 +96,91 @@ static int mt6789_spk_i2s_in_type_get(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+static struct snd_soc_component *
+mt6789_mt6366_get_codec_cmpnt(struct snd_soc_card *card)
+{
+	struct snd_soc_pcm_runtime *rtd;
+	struct snd_soc_component *cmpnt;
+
+	if (!card)
+		return NULL;
+
+	for_each_card_rtds(card, rtd) {
+		cmpnt = snd_soc_rtdcom_lookup(rtd, CODEC_MT6358_NAME);
+		if (cmpnt)
+			return cmpnt;
+	}
+
+	for_each_card_components(card, cmpnt) {
+		if (cmpnt->driver && cmpnt->driver->name &&
+		    !strcmp(cmpnt->driver->name, CODEC_MT6358_NAME))
+			return cmpnt;
+	}
+
+	return NULL;
+}
+
+static void mt6789_mt6366_apply_spk_lr_swap(struct snd_soc_card *card,
+					    bool swap)
+{
+	struct snd_soc_component *codec_cmpnt;
+	int ret;
+
+	codec_cmpnt = mt6789_mt6366_get_codec_cmpnt(card);
+	if (!codec_cmpnt) {
+		dev_warn(card->dev, "%s(), failed to find %s component\n",
+			 __func__, CODEC_MT6358_NAME);
+		return;
+	}
+
+	ret = mt6358_set_dl_lr_swap(codec_cmpnt, swap);
+	if (ret < 0)
+		dev_warn(card->dev, "%s(), set_dl_lr_swap(%d) failed: %d\n",
+			 __func__, swap, ret);
+}
+
 static int mt6789_mt6366_spk_amp_event(struct snd_soc_dapm_widget *w,
 					struct snd_kcontrol *kcontrol,
 					int event)
 {
 	struct snd_soc_dapm_context *dapm = w->dapm;
 	struct snd_soc_card *card = dapm->card;
+	bool spk_lr_swap = card && card->dev &&
+			   of_property_read_bool(card->dev->of_node,
+						 "mediatek,spk-lr-swap");
 
-	dev_info(card->dev, "%s(), event %d\n", __func__, event);
+	if (event != SND_SOC_DAPM_WILL_PMU)
+		dev_info(card->dev, "%s(), event %d\n", __func__, event);
 
 	switch (event) {
+	case SND_SOC_DAPM_WILL_PMU:
+		if (spk_lr_swap)
+			mt6789_mt6366_apply_spk_lr_swap(card, true);
+		break;
 	case SND_SOC_DAPM_POST_PMU:
 		/* spk amp on control */
+		if (spk_lr_swap)
+			mt6789_mt6366_apply_spk_lr_swap(card, true);
 
 #if IS_ENABLED(CONFIG_SND_SOC_OCA72XXX)
-		/*切换 PA OCA_DEV_0 为 Music 场景*/
-		if (oca72xxx_get_dev_count() > OCA_DEV_0) {
-			oca72xxx_set_profile(OCA_DEV_0, oca_profile[0]);
-		}
-		
-		/*切换 PA OCA_DEV_1 为 Music 场景*/
-		if (oca72xxx_get_dev_count() > OCA_DEV_1) {
-			oca72xxx_set_profile(OCA_DEV_1, oca_profile[0]);
+		if (oca72xxx_get_dev_count() > 0) {
+			/*切换 PA OCA_DEV_0 / OCA_DEV_1 为 Music 场景*/
+			oca72xxx_set_profile_if_present(OCA_DEV_0, oca_profile[0]);
+			oca72xxx_set_profile_if_present(OCA_DEV_1, oca_profile[0]);
 		}
 #endif
 		break;
 	case SND_SOC_DAPM_PRE_PMD:
 		/* spk amp off control */
 #if IS_ENABLED(CONFIG_SND_SOC_OCA72XXX)
-		/*切换 PA OCA_DEV_0 为 off 场景*/
-		if (oca72xxx_get_dev_count() > OCA_DEV_0) {
-			oca72xxx_set_profile(OCA_DEV_0, oca_profile[1]);
-		}
-		
-		if (oca72xxx_get_dev_count() > OCA_DEV_1) {
-			oca72xxx_set_profile(OCA_DEV_1, oca_profile[1]);
+		if (oca72xxx_get_dev_count() > 0) {
+			/*切换 PA OCA_DEV_0 / OCA_DEV_1 为 off 场景*/
+			oca72xxx_set_profile_if_present(OCA_DEV_0, oca_profile[1]);
+			oca72xxx_set_profile_if_present(OCA_DEV_1, oca_profile[1]);
 		}
 #endif
+		if (spk_lr_swap)
+			mt6789_mt6366_apply_spk_lr_swap(card, false);
 		break;
 	default:
 		break;
@@ -141,7 +190,15 @@ static int mt6789_mt6366_spk_amp_event(struct snd_soc_dapm_widget *w,
 };
 
 static const struct snd_soc_dapm_widget mt6789_mt6366_widgets[] = {
-	SND_SOC_DAPM_SPK(EXT_SPK_AMP_W_NAME, mt6789_mt6366_spk_amp_event),
+	{
+		.id = snd_soc_dapm_spk,
+		.name = EXT_SPK_AMP_W_NAME,
+		.reg = SND_SOC_NOPM,
+		.event = mt6789_mt6366_spk_amp_event,
+		.event_flags = SND_SOC_DAPM_WILL_PMU |
+			       SND_SOC_DAPM_POST_PMU |
+			       SND_SOC_DAPM_PRE_PMD,
+	},
 };
 
 static const struct snd_soc_dapm_route mt6789_mt6366_routes[] = {
@@ -361,6 +418,10 @@ static int mt6789_mt6366_init(struct snd_soc_pcm_runtime *rtd)
 
 	/* disable ext amp connection */
 	snd_soc_dapm_disable_pin(dapm, EXT_SPK_AMP_W_NAME);
+	if (rtd->card && rtd->card->dev &&
+	    of_property_read_bool(rtd->card->dev->of_node,
+				  "mediatek,spk-lr-swap"))
+		mt6358_set_dl_lr_swap(codec_component, false);
 #if IS_ENABLED(CONFIG_SND_SOC_MT6366_ACCDET)
 	mt6358_accdet_init(codec_component, rtd->card);
 #endif
@@ -1251,6 +1312,14 @@ static int mt6789_mt6366_dev_probe(struct platform_device *pdev)
 	return ret;
 }
 
+static void mt6789_mt6366_dev_shutdown(struct platform_device *pdev)
+{
+	struct snd_soc_card *card = &mt6789_mt6366_soc_card;
+
+	if (of_property_read_bool(pdev->dev.of_node, "mediatek,spk-lr-swap"))
+		mt6789_mt6366_apply_spk_lr_swap(card, false);
+}
+
 #if IS_ENABLED(CONFIG_OF)
 static const struct of_device_id mt6789_mt6366_dt_match[] = {
 	{.compatible = "mediatek,mt6789-mt6366-sound",},
@@ -1272,6 +1341,7 @@ static struct platform_driver mt6789_mt6366_driver = {
 		.pm = &mt6789_mt6366_pm_ops,
 	},
 	.probe = mt6789_mt6366_dev_probe,
+	.shutdown = mt6789_mt6366_dev_shutdown,
 };
 
 module_platform_driver(mt6789_mt6366_driver);

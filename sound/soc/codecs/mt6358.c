@@ -97,6 +97,31 @@ int mt6358_set_mtkaif_protocol(struct snd_soc_component *cmpnt,
 }
 EXPORT_SYMBOL_GPL(mt6358_set_mtkaif_protocol);
 
+int mt6358_set_dl_lr_swap(struct snd_soc_component *cmpnt, bool swap)
+{
+	struct mt6358_priv *priv;
+	int ret;
+
+	if (!cmpnt)
+		return -EINVAL;
+
+	priv = snd_soc_component_get_drvdata(cmpnt);
+	if (!priv || !priv->regmap)
+		return -EINVAL;
+
+	mutex_lock(&priv->lr_swap_lock);
+	priv->dl_lr_swap = swap;
+	priv->dl_lr_swap_configured = true;
+	ret = regmap_update_bits(priv->regmap, MT6358_AFE_UL_DL_CON0,
+				 AFE_DL_LR_SWAP_MASK_SFT,
+				 swap ? AFE_DL_LR_SWAP_MASK_SFT : 0);
+	mutex_unlock(&priv->lr_swap_lock);
+
+	dev_info(priv->dev, "%s(), swap %d, ret %d\n", __func__, swap, ret);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mt6358_set_dl_lr_swap);
+
 static void playback_gpio_set(struct mt6358_priv *priv)
 {
 	/* set gpio mosi mode */
@@ -1044,6 +1069,16 @@ static int mt_aif_in_event(struct snd_soc_dapm_widget *w,
 		regmap_write(priv->regmap, MT6358_AFUNC_AUD_CON2, 0x0003);
 		/* sdm fifo enable */
 		regmap_write(priv->regmap, MT6358_AFUNC_AUD_CON2, 0x000B);
+
+		mutex_lock(&priv->lr_swap_lock);
+		if (priv->dl_lr_swap_configured) {
+			regmap_update_bits(priv->regmap,
+					   MT6358_AFE_UL_DL_CON0,
+					   AFE_DL_LR_SWAP_MASK_SFT,
+					   priv->dl_lr_swap ?
+					   AFE_DL_LR_SWAP_MASK_SFT : 0);
+		}
+		mutex_unlock(&priv->lr_swap_lock);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
 		/* DL scrambler disabling sequence */
@@ -6316,9 +6351,13 @@ static int mt6358_rcv_mic_set(struct snd_kcontrol *kcontrol,
 	/* sdm fifo enable */
 	regmap_write(priv->regmap, MT6358_AFUNC_AUD_CON2, 0x000B);
 
-	/* afe enable, dl_lr_swap = 0 */
+	/* afe enable, preserve configured dl_lr_swap */
+	mutex_lock(&priv->lr_swap_lock);
 	regmap_update_bits(priv->regmap, MT6358_AFE_UL_DL_CON0,
-			   0x4001, 0x0001);
+			   AFE_DL_LR_SWAP_MASK_SFT | AFE_ON_MASK_SFT,
+			   (priv->dl_lr_swap ? AFE_DL_LR_SWAP_MASK_SFT : 0) |
+			   AFE_ON_MASK_SFT);
+	mutex_unlock(&priv->lr_swap_lock);
 
 	/* turn on dl */
 	regmap_write(priv->regmap, MT6358_AFE_DL_SRC2_CON0_L, 0x0001);
@@ -7783,6 +7822,7 @@ static int mt6358_platform_driver_probe(struct platform_device *pdev)
 	if (!priv)
 		return -ENOMEM;
 
+	mutex_init(&priv->lr_swap_lock);
 	dev_set_drvdata(&pdev->dev, priv);
 
 	priv->dev = &pdev->dev;

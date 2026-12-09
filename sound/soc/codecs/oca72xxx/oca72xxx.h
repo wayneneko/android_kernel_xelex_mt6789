@@ -98,9 +98,11 @@ struct oca72xxx {
 	int32_t dev_index;
 	char *current_profile;
 	char prof_off_name[OCA_PROFILE_STR_MAX];
+	char pending_profile[OCA_PROFILE_STR_MAX];
 	uint32_t off_bin_status;
 	struct device *dev;
 
+	struct mutex profile_lock;
 	struct mutex reg_lock;
 	struct oca_device oca_dev;
 	struct oca_i2c_packet i2c_packet;
