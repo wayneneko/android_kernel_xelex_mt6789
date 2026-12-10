@@ -353,11 +353,20 @@ struct synaptics_rmi4_data {
 	struct kobject *board_prop_dir;
 	struct regulator *pwr_reg;
 	struct regulator *bus_reg;
+	/*
+	 * Lock hierarchy (outermost -> innermost):
+	 * standby_ctrl_mutex -> input_dev->mutex -> rmi4_power_mutex ->
+	 * rmi4_reset_mutex ->
+	 * { rmi4_doze_mutex, rmi4_irq_mutex, rmi4_report_mutex,
+	 *   exp_data.mutex } ->
+	 * rmi4_io_ctrl_mutex
+	 */
 	struct mutex rmi4_reset_mutex;
 	struct mutex rmi4_report_mutex;
 	struct mutex rmi4_io_ctrl_mutex;
 	struct mutex rmi4_power_mutex;
 	struct mutex rmi4_irq_mutex;
+	struct mutex rmi4_doze_mutex;
 	unsigned char current_page;
 	unsigned char button_0d_enabled;
 	unsigned char full_pm_cycle;
@@ -391,6 +400,20 @@ struct synaptics_rmi4_data {
 	bool while_2d_status[MAX_NUMBER_OF_BUTTONS];
 #endif
 	unsigned short ctrl_28_address;
+	bool f12_ctrl20_valid;
+	unsigned short f12_ctrl20_addr;
+	bool f01_doze_valid;
+	bool f01_doze_tuned;
+	bool f01_has_adj_doze;
+	bool f01_has_adj_doze_holdoff;
+	bool f01_doze_logged;
+	unsigned short f01_doze_interval_addr;
+	unsigned short f01_wakeup_thresh_addr;
+	unsigned short f01_doze_holdoff_addr;
+	unsigned char orig_doze_interval;
+	unsigned char orig_wakeup_threshold;
+	unsigned char orig_doze_holdoff;
+	unsigned char active_doze_interval;
 	struct workqueue_struct *workqueue;
 	int (*reset_device)(struct synaptics_rmi4_data *rmi4_data);
 	int (*irq_enable)(struct synaptics_rmi4_data *rmi4_data, bool enable,

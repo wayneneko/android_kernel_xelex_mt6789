@@ -140,6 +140,11 @@ MODULE_PARM_DESC(one_euro_deadzone,
 #define F01_STD_QUERY_LEN 21
 #define F01_BUID_ID_OFFSET 18
 
+/* F01_RMI_Query1 capability bits (matches drivers/input/rmi4/rmi_f01.c) */
+#define F01_QRY1_HAS_LTS BIT(2)
+#define F01_QRY1_HAS_ADJ_DOZE BIT(5)
+#define F01_QRY1_HAS_ADJ_DOZE_HOFF BIT(6)
+
 #define STATUS_NO_ERROR 0x00
 #define STATUS_RESET_OCCURRED 0x01
 #define STATUS_INVALID_CONFIG 0x02
@@ -160,13 +165,48 @@ MODULE_PARM_DESC(one_euro_deadzone,
 #define BB10_SWIPE_MAX_DURATION_MS 850
 #define BB10_SWIPE_HANDOFF_DELAY_MS 125
 
+/*
+ * S3320T F01 Adjustable Doze tuning for BB10 LP_ACTIVE swipe-to-wake standby.
+ * Values are safely bounded against firmware NVM defaults and symmetrically
+ * restored on sensor_wake(); completely untouched when swipe-to-wake is off.
+ */
+static unsigned int lp_doze_interval = 2;
+module_param(lp_doze_interval, uint, 0644);
+MODULE_PARM_DESC(lp_doze_interval,
+	"LP gesture F01 Doze scan interval in 10ms units (0 = keep NVM default, "
+	"clamped to [orig_doze_interval..10]; default: 2 = 20ms)");
+
+static unsigned int lp_doze_wakeup_thresh;
+module_param(lp_doze_wakeup_thresh, uint, 0644);
+MODULE_PARM_DESC(lp_doze_wakeup_thresh,
+	"LP gesture F01 Doze capacitance wakeup threshold (0 = keep NVM default, "
+	"clamped to [orig_wakeup_threshold..255]; default: 0)");
+
+static unsigned int lp_doze_holdoff = 1;
+module_param(lp_doze_holdoff, uint, 0644);
+MODULE_PARM_DESC(lp_doze_holdoff,
+	"LP gesture F01 Doze re-entry holdoff in 100ms units (0 = keep NVM default, "
+	"clamped <= min(orig_doze_holdoff, 50); default: 1 = 100ms)");
+
+static unsigned int lp_doze_start_y_pct = 76;
+module_param(lp_doze_start_y_pct, uint, 0644);
+MODULE_PARM_DESC(lp_doze_start_y_pct,
+	"BB10 swipe start Y threshold percentage [65..90] when F01 Doze tuning is "
+	"active with >=20ms scan interval (default: 76)");
+
+static int synaptics_rmi4_f12_restore_ctrl20(
+		struct synaptics_rmi4_data *rmi4_data);
 static int synaptics_rmi4_f12_set_enables(struct synaptics_rmi4_data *rmi4_data,
 		unsigned short ctrl28);
 
 static int synaptics_rmi4_free_fingers(struct synaptics_rmi4_data *rmi4_data);
+static int synaptics_rmi4_reinit_device_locked(
+		struct synaptics_rmi4_data *rmi4_data);
 static int synaptics_rmi4_reinit_device(struct synaptics_rmi4_data *rmi4_data);
 static int synaptics_rmi4_reset_device(struct synaptics_rmi4_data *rmi4_data);
 static int synaptics_rmi4_sensor_report(struct synaptics_rmi4_data *rmi4_data);
+static int synaptics_rmi4_irq_enable_ext(struct synaptics_rmi4_data *rmi4_data,
+		bool enable, bool attn_only, bool reset_locked);
 static int synaptics_rmi4_irq_enable(struct synaptics_rmi4_data *rmi4_data,
 		bool enable, bool attn_only);
 
@@ -852,6 +892,20 @@ static ssize_t synaptics_rmi4_suspend_store(struct device *dev,
 	return count;
 }
 
+static int synaptics_rmi4_get_lp_swipe_start_y_pct(
+		const struct synaptics_rmi4_data *rmi4_data)
+{
+	unsigned int pct = BB10_SWIPE_START_Y_PCT;
+
+	if (READ_ONCE(rmi4_data->f01_doze_tuned) &&
+			READ_ONCE(rmi4_data->active_doze_interval) >= 2) {
+		pct = clamp_t(unsigned int, READ_ONCE(lp_doze_start_y_pct),
+				65U, 90U);
+	}
+
+	return (int)pct;
+}
+
 static void synaptics_rmi4_reset_gesture_state_locked(
 		struct synaptics_rmi4_data *rmi4_data)
 {
@@ -966,8 +1020,10 @@ static void synaptics_rmi4_process_lp_swipe_locked(
 		return;
 
 	if (!rmi4_data->gesture_tracking) {
+		int start_y_pct =
+				synaptics_rmi4_get_lp_swipe_start_y_pct(rmi4_data);
 		int min_start_y = (rmi4_data->sensor_max_y *
-				BB10_SWIPE_START_Y_PCT) / 100;
+				start_y_pct) / 100;
 
 		if (y < min_start_y) {
 			dev_info(rmi4_data->pdev->dev.parent,
@@ -1200,7 +1256,7 @@ static int synaptics_rmi4_apply_gesture_state(
 		retval = 0;
 		if (rst_changed > 0)
 			retval = synaptics_rmi4_reinit_device(rmi4_data);
-		if (retval >= 0)
+		else
 			retval = synaptics_rmi4_sensor_doze(rmi4_data);
 		if (retval < 0) {
 			dev_warn(rmi4_data->pdev->dev.parent,
@@ -1209,8 +1265,6 @@ static int synaptics_rmi4_apply_gesture_state(
 			msleep(35);
 			rmi4_data->current_page = MASK_8BIT;
 			retval = synaptics_rmi4_reinit_device(rmi4_data);
-			if (retval >= 0)
-				retval = synaptics_rmi4_sensor_doze(rmi4_data);
 		}
 		if (retval >= 0)
 			retval = synaptics_rmi4_irq_enable(
@@ -1223,6 +1277,7 @@ static int synaptics_rmi4_apply_gesture_state(
 			mutex_unlock(&rmi4_data->rmi4_report_mutex);
 
 			synaptics_rmi4_irq_enable(rmi4_data, false, false);
+			synaptics_rmi4_sensor_sleep(rmi4_data);
 			mutex_unlock(&rmi4_data->input_dev->mutex);
 			synaptics_rmi4_set_panel_gesture_keep_reset(
 					false, true);
@@ -1857,8 +1912,10 @@ static int synaptics_rmi4_f12_abs_report(struct synaptics_rmi4_data *rmi4_data,
 		int lp_x = 0;
 		int lp_y = 0;
 		int edge_grip_margin = rmi4_data->sensor_max_x / 28;
+		int start_y_pct =
+				synaptics_rmi4_get_lp_swipe_start_y_pct(rmi4_data);
 		int min_start_y = (rmi4_data->sensor_max_y *
-				BB10_SWIPE_START_Y_PCT) / 100;
+				start_y_pct) / 100;
 
 		for (finger = 0; finger < fingers_to_process; finger++) {
 			struct synaptics_rmi4_f12_finger_data *finger_data =
@@ -2451,10 +2508,11 @@ static int synaptics_rmi4_int_enable(struct synaptics_rmi4_data *rmi4_data,
 	return retval;
 }
 
-static int synaptics_rmi4_irq_enable(struct synaptics_rmi4_data *rmi4_data,
-		bool enable, bool attn_only)
+static int synaptics_rmi4_irq_enable_ext(struct synaptics_rmi4_data *rmi4_data,
+		bool enable, bool attn_only, bool reset_locked)
 {
 	int retval = 0;
+	bool need_reinit = false;
 
 	if (attn_only) {
 		retval = synaptics_rmi4_int_enable(rmi4_data, enable);
@@ -2463,6 +2521,11 @@ static int synaptics_rmi4_irq_enable(struct synaptics_rmi4_data *rmi4_data,
 
 	mutex_lock(&rmi4_data->rmi4_irq_mutex);
 	if (enable) {
+		unsigned char intr_data[MAX_INTR_REGISTERS + 1];
+		struct synaptics_rmi4_f01_device_status status;
+		unsigned short read_len;
+		int reg_ret;
+
 		if (rmi4_data->irq_enabled) {
 			mutex_unlock(&rmi4_data->rmi4_irq_mutex);
 			return retval;
@@ -2474,8 +2537,29 @@ static int synaptics_rmi4_irq_enable(struct synaptics_rmi4_data *rmi4_data,
 			return retval;
 		}
 
-		/* Process and clear interrupts */
-		synaptics_rmi4_sensor_report(rmi4_data);
+		/*
+		 * Clear latched F01 status / interrupt registers directly via
+		 * I2C (rmi4_io_ctrl_mutex only) before request_irq() so
+		 * rmi4_irq_mutex never nests rmi4_reset_mutex. Defer any
+		 * unconfigured controller reinit until after rmi4_irq_mutex
+		 * is released.
+		 */
+		read_len = min_t(unsigned short,
+				rmi4_data->num_of_intr_regs,
+				MAX_INTR_REGISTERS) + 1;
+		reg_ret = synaptics_rmi4_reg_read(rmi4_data,
+				rmi4_data->f01_data_base_addr,
+				intr_data,
+				read_len);
+		if (reg_ret < 0) {
+			dev_err(rmi4_data->pdev->dev.parent,
+					"%s: Failed to read interrupt status (%d)\n",
+					__func__, reg_ret);
+		} else {
+			status.data[0] = intr_data[0];
+			need_reinit = (status.unconfigured &&
+					!status.flash_prog);
+		}
 
 		retval = request_irq(rmi4_data->irq,
 				synaptics_rmi4_irq, IRQF_TRIGGER_FALLING,
@@ -2509,7 +2593,31 @@ static int synaptics_rmi4_irq_enable(struct synaptics_rmi4_data *rmi4_data,
 	}
 	mutex_unlock(&rmi4_data->rmi4_irq_mutex);
 
+	if (need_reinit) {
+		int reinit_ret;
+
+		dev_info(rmi4_data->pdev->dev.parent,
+				"%s: Reconfiguring controller\n", __func__);
+		if (reset_locked)
+			reinit_ret = synaptics_rmi4_reinit_device_locked(
+					rmi4_data);
+		else
+			reinit_ret = synaptics_rmi4_reinit_device(rmi4_data);
+		if (reinit_ret < 0) {
+			dev_err(rmi4_data->pdev->dev.parent,
+					"%s: Failed to reinit device (%d)\n",
+					__func__, reinit_ret);
+		}
+	}
+
 	return retval;
+}
+
+static int synaptics_rmi4_irq_enable(struct synaptics_rmi4_data *rmi4_data,
+		bool enable, bool attn_only)
+{
+	return synaptics_rmi4_irq_enable_ext(rmi4_data, enable, attn_only,
+			false);
 }
 
 static void synaptics_rmi4_set_intr_mask(struct synaptics_rmi4_fn *fhandler,
@@ -2785,6 +2893,30 @@ static int synaptics_rmi4_f11_init(struct synaptics_rmi4_data *rmi4_data,
 	return retval;
 }
 
+static int synaptics_rmi4_f12_restore_ctrl20(
+		struct synaptics_rmi4_data *rmi4_data)
+{
+	const struct synaptics_dsx_board_data *bdata =
+			rmi4_data->hw_if ? rmi4_data->hw_if->board_data : NULL;
+	unsigned char ctrl20_data[3] = { 0x01, 0x01, 0x00 };
+	int retval;
+
+	if (!bdata || bdata->touchpad || !rmi4_data->f12_ctrl20_valid)
+		return 0;
+
+	dev_dbg(rmi4_data->pdev->dev.parent,
+			"%s: Restoring F12_CTRL_20 (0x%04x)\n",
+			__func__, rmi4_data->f12_ctrl20_addr);
+	retval = synaptics_rmi4_reg_write(rmi4_data,
+			rmi4_data->f12_ctrl20_addr,
+			ctrl20_data,
+			sizeof(ctrl20_data));
+	if (retval < 0)
+		return retval;
+
+	return 0;
+}
+
 static int synaptics_rmi4_f12_set_enables(struct synaptics_rmi4_data *rmi4_data,
 		unsigned short ctrl28)
 {
@@ -2822,7 +2954,7 @@ static int synaptics_rmi4_f12_init(struct synaptics_rmi4_data *rmi4_data,
 	struct synaptics_rmi4_f12_extra_data *extra_data;
 	unsigned char size_of_query_5;
 	struct synaptics_rmi4_f12_query_5 query_5 = { { {0} } };
-	struct synaptics_rmi4_f12_query_8 query_8;
+	struct synaptics_rmi4_f12_query_8 query_8 = { { {0} } };
 	struct synaptics_rmi4_f12_ctrl_8 ctrl_8;
 	struct synaptics_rmi4_f12_ctrl_23 ctrl_23;
 	uint16_t pitch_of_rx_q4_12, pitch_of_tx_q4_12;
@@ -2847,6 +2979,9 @@ static int synaptics_rmi4_f12_init(struct synaptics_rmi4_data *rmi4_data,
 			sizeof(size_of_query_5));
 	if (retval < 0)
 		return retval;
+
+	if (size_of_query_5 > sizeof(query_5.data))
+		size_of_query_5 = sizeof(query_5.data);
 
 	retval = synaptics_rmi4_reg_read(rmi4_data,
 			fhandler->full_addr.query_base + 5,
@@ -2936,6 +3071,9 @@ static int synaptics_rmi4_f12_init(struct synaptics_rmi4_data *rmi4_data,
 	if (retval < 0)
 		return retval;
 
+	if (size_of_query8 > sizeof(query_8.data))
+		size_of_query8 = sizeof(query_8.data);
+
 	retval = synaptics_rmi4_reg_read(rmi4_data,
 			fhandler->full_addr.query_base + 8,
 			query_8.data,
@@ -2991,15 +3129,21 @@ static int synaptics_rmi4_f12_init(struct synaptics_rmi4_data *rmi4_data,
 	rmi4_data->report_enable |= (RPT_WX | RPT_WY);
 #endif
 
-	dev_dbg(rmi4_data->pdev->dev.parent,
-		"%s: Writing to F12_CTRL_20\n",
-		__func__);
-	retval = synaptics_rmi4_reg_write(rmi4_data,
-			fhandler->full_addr.ctrl_base + ctrl_20_offset,
-			ctrl_20_data,
-			sizeof(ctrl_20_data));
-	if (retval < 0)
-		return retval;
+	if (query_5.ctrl20_is_present) {
+		dev_dbg(rmi4_data->pdev->dev.parent,
+			"%s: Writing to F12_CTRL_20\n",
+			__func__);
+		retval = synaptics_rmi4_reg_write(rmi4_data,
+				fhandler->full_addr.ctrl_base + ctrl_20_offset,
+				ctrl_20_data,
+				sizeof(ctrl_20_data));
+		if (retval < 0)
+			return retval;
+
+		rmi4_data->f12_ctrl20_addr =
+				fhandler->full_addr.ctrl_base + ctrl_20_offset;
+		rmi4_data->f12_ctrl20_valid = true;
+	}
 
 	retval = synaptics_rmi4_f12_set_enables(rmi4_data,
 			fhandler->full_addr.ctrl_base + ctrl_28_offset);
@@ -3213,6 +3357,19 @@ static int synaptics_rmi4_query_device(struct synaptics_rmi4_data *rmi4_data)
 	struct synaptics_rmi4_fn_desc rmi_fd;
 	struct synaptics_rmi4_fn *fhandler;
 	struct synaptics_rmi4_device_info *rmi;
+	const struct synaptics_dsx_board_data *bdata =
+			rmi4_data->hw_if ? rmi4_data->hw_if->board_data : NULL;
+
+	/*
+	 * Unconditionally invalidate cached F01 Doze and F12 CTRL20 metadata
+	 * at the very entry before any flash_prog_mode jump or early return.
+	 */
+	mutex_lock(&rmi4_data->rmi4_doze_mutex);
+	rmi4_data->f01_doze_valid = false;
+	WRITE_ONCE(rmi4_data->f01_doze_tuned, false);
+	WRITE_ONCE(rmi4_data->active_doze_interval, 0);
+	rmi4_data->f12_ctrl20_valid = false;
+	mutex_unlock(&rmi4_data->rmi4_doze_mutex);
 
 	rmi = &(rmi4_data->rmi4_mod_info);
 
@@ -3220,6 +3377,7 @@ rescan_pdt:
 	f01found = false;
 	was_in_bl_mode = false;
 	intr_count = 0;
+	rmi4_data->f12_ctrl20_valid = false;
 	INIT_LIST_HEAD(&rmi->support_fn_list);
 
 	/* Scan the page description tables of the pages to service */
@@ -3411,6 +3569,98 @@ flash_prog_mode:
 	retval = synaptics_rmi4_set_configured(rmi4_data);
 	if (retval < 0)
 		return retval;
+
+	/*
+	 * Cache F01 Adjustable Doze NVM baseline registers for display touch.
+	 * In q30_v1_factory.dts, synaptics@67 does not specify
+	 * synaptics,pwr-reg-name (pwr_reg == NULL), so probe() always performs
+	 * a hard POR via reset_gpio (GPIO 152) and reset_device() issues an F01
+	 * software reset before calling query_device(), guaranteeing that the
+	 * register values read below are fresh firmware NVM defaults.
+	 */
+	if (!rmi4_data->flash_prog_mode && bdata && !bdata->touchpad) {
+		bool has_lts = !!(f01_query[1] & F01_QRY1_HAS_LTS);
+		bool has_adj_doze = !!(f01_query[1] & F01_QRY1_HAS_ADJ_DOZE);
+		bool has_adj_holdoff =
+				!!(f01_query[1] & F01_QRY1_HAS_ADJ_DOZE_HOFF);
+		unsigned short ctrl_addr = rmi4_data->f01_ctrl_base_addr + 1 +
+				rmi4_data->num_of_intr_regs;
+		unsigned short doze_int_addr = 0;
+		unsigned short wake_thresh_addr = 0;
+		unsigned short doze_holdoff_addr = 0;
+		unsigned char orig_int = 0;
+		unsigned char orig_thresh = 0;
+		unsigned char orig_holdoff = 0;
+		bool read_ok = true;
+
+		mutex_lock(&rmi4_data->rmi4_doze_mutex);
+		if (has_adj_doze) {
+			doze_int_addr = ctrl_addr;
+			wake_thresh_addr = ctrl_addr + 1;
+			ctrl_addr += 2;
+
+			if (synaptics_rmi4_reg_read(rmi4_data, doze_int_addr,
+					&orig_int, sizeof(orig_int)) < 0 ||
+			    synaptics_rmi4_reg_read(rmi4_data, wake_thresh_addr,
+					&orig_thresh, sizeof(orig_thresh)) < 0) {
+				dev_warn(rmi4_data->pdev->dev.parent,
+						"%s: Failed to read F01 adjustable doze baseline\n",
+						__func__);
+				read_ok = false;
+			}
+		}
+
+		if (has_lts)
+			ctrl_addr++;
+
+		if (read_ok && has_adj_holdoff) {
+			doze_holdoff_addr = ctrl_addr;
+			ctrl_addr++;
+
+			if (synaptics_rmi4_reg_read(rmi4_data,
+					doze_holdoff_addr,
+					&orig_holdoff,
+					sizeof(orig_holdoff)) < 0) {
+				dev_warn(rmi4_data->pdev->dev.parent,
+						"%s: Failed to read F01 adjustable doze holdoff baseline\n",
+						__func__);
+				read_ok = false;
+			}
+		}
+
+		if (read_ok) {
+			rmi4_data->f01_has_adj_doze = has_adj_doze;
+			rmi4_data->f01_has_adj_doze_holdoff = has_adj_holdoff;
+			rmi4_data->f01_doze_interval_addr = doze_int_addr;
+			rmi4_data->f01_wakeup_thresh_addr = wake_thresh_addr;
+			rmi4_data->f01_doze_holdoff_addr = doze_holdoff_addr;
+			rmi4_data->orig_doze_interval = orig_int;
+			rmi4_data->orig_wakeup_threshold = orig_thresh;
+			rmi4_data->orig_doze_holdoff = orig_holdoff;
+			WRITE_ONCE(rmi4_data->active_doze_interval, orig_int);
+			WRITE_ONCE(rmi4_data->f01_doze_tuned, false);
+			rmi4_data->f01_doze_valid =
+					(has_adj_doze || has_adj_holdoff);
+		}
+		mutex_unlock(&rmi4_data->rmi4_doze_mutex);
+
+		if (read_ok && !rmi4_data->f01_doze_logged) {
+			rmi4_data->f01_doze_logged = true;
+			dev_info(rmi4_data->pdev->dev.parent,
+					"%s: F01 doze NVM baseline: props=0x%02x adj_doze=%d adj_holdoff=%d lts=%d orig_interval=%u (%u ms @0x%04x) orig_wake_thresh=%u (@0x%04x) orig_holdoff=%u (%u ms @0x%04x)\n",
+					__func__, f01_query[1],
+					has_adj_doze ? 1 : 0,
+					has_adj_holdoff ? 1 : 0,
+					has_lts ? 1 : 0,
+					orig_int,
+					(unsigned int)orig_int * 10U,
+					doze_int_addr,
+					orig_thresh, wake_thresh_addr,
+					orig_holdoff,
+					(unsigned int)orig_holdoff * 100U,
+					doze_holdoff_addr);
+		}
+	}
 
 	return 0;
 }
@@ -3776,7 +4026,9 @@ static int synaptics_rmi4_sw_reset(struct synaptics_rmi4_data *rmi4_data)
 	return 0;
 }
 
-static int synaptics_rmi4_reinit_device(struct synaptics_rmi4_data *rmi4_data)
+/* Caller must hold rmi4_data->rmi4_reset_mutex. */
+static int synaptics_rmi4_reinit_device_locked(
+		struct synaptics_rmi4_data *rmi4_data)
 {
 	int retval;
 	struct synaptics_rmi4_fn *fhandler;
@@ -3785,7 +4037,11 @@ static int synaptics_rmi4_reinit_device(struct synaptics_rmi4_data *rmi4_data)
 
 	rmi = &(rmi4_data->rmi4_mod_info);
 
-	mutex_lock(&(rmi4_data->rmi4_reset_mutex));
+	mutex_lock(&rmi4_data->rmi4_doze_mutex);
+	if (rmi4_data->f01_doze_valid)
+		WRITE_ONCE(rmi4_data->active_doze_interval,
+				rmi4_data->orig_doze_interval);
+	mutex_unlock(&rmi4_data->rmi4_doze_mutex);
 
 	mutex_lock(&rmi4_data->rmi4_io_ctrl_mutex);
 	rmi4_data->current_page = MASK_8BIT;
@@ -3802,6 +4058,10 @@ static int synaptics_rmi4_reinit_device(struct synaptics_rmi4_data *rmi4_data)
 	if (!list_empty(&rmi->support_fn_list)) {
 		list_for_each_entry(fhandler, &rmi->support_fn_list, link) {
 			if (fhandler->fn_number == SYNAPTICS_RMI4_F12) {
+				retval = synaptics_rmi4_f12_restore_ctrl20(
+						rmi4_data);
+				if (retval < 0)
+					goto exit;
 				retval = synaptics_rmi4_f12_set_enables(rmi4_data, 0);
 				if (retval < 0)
 					goto exit;
@@ -3830,10 +4090,20 @@ static int synaptics_rmi4_reinit_device(struct synaptics_rmi4_data *rmi4_data)
 	retval = synaptics_rmi4_set_configured(rmi4_data);
 #ifdef CONFIG_PM
 	if (retval >= 0 && rmi4_data->suspend && rmi4_data->lp_gesture_active)
-		synaptics_rmi4_sensor_doze(rmi4_data);
+		retval = synaptics_rmi4_sensor_doze(rmi4_data);
 #endif
 exit:
-	mutex_unlock(&(rmi4_data->rmi4_reset_mutex));
+	return retval;
+}
+
+static int synaptics_rmi4_reinit_device(struct synaptics_rmi4_data *rmi4_data)
+{
+	int retval;
+
+	mutex_lock(&rmi4_data->rmi4_reset_mutex);
+	retval = synaptics_rmi4_reinit_device_locked(rmi4_data);
+	mutex_unlock(&rmi4_data->rmi4_reset_mutex);
+
 	return retval;
 }
 
@@ -3847,11 +4117,24 @@ static int synaptics_rmi4_reset_device(struct synaptics_rmi4_data *rmi4_data)
 
 	mutex_lock(&(rmi4_data->rmi4_reset_mutex));
 
+	/*
+	 * Invalidate cached F01 Doze and F12 CTRL20 metadata before issuing
+	 * sw_reset() so no concurrent sensor_doze() can write tuned registers
+	 * during the post-reset window before query_device() reads clean NVM
+	 * defaults.
+	 */
+	mutex_lock(&rmi4_data->rmi4_doze_mutex);
+	rmi4_data->f01_doze_valid = false;
+	WRITE_ONCE(rmi4_data->f01_doze_tuned, false);
+	WRITE_ONCE(rmi4_data->active_doze_interval, 0);
+	rmi4_data->f12_ctrl20_valid = false;
+	mutex_unlock(&rmi4_data->rmi4_doze_mutex);
+
 	mutex_lock(&rmi4_data->rmi4_io_ctrl_mutex);
 	rmi4_data->current_page = MASK_8BIT;
 	mutex_unlock(&rmi4_data->rmi4_io_ctrl_mutex);
 
-	synaptics_rmi4_irq_enable(rmi4_data, false, false);
+	synaptics_rmi4_irq_enable_ext(rmi4_data, false, false, true);
 
 	retval = synaptics_rmi4_sw_reset(rmi4_data);
 	if (retval < 0) {
@@ -3894,7 +4177,7 @@ static int synaptics_rmi4_reset_device(struct synaptics_rmi4_data *rmi4_data)
 	}
 	mutex_unlock(&rmi4_data->exp_data.mutex);
 
-	synaptics_rmi4_irq_enable(rmi4_data, true, false);
+	synaptics_rmi4_irq_enable_ext(rmi4_data, true, false, true);
 
 	if (!rmi4_data->hw_if->board_data->touchpad) {
 		printk("%s:mdss_fb_send_panel_dead\n",__func__);
@@ -4040,12 +4323,21 @@ static int synaptics_rmi4_probe(struct platform_device *pdev)
 	rmi4_data->reset_device = synaptics_rmi4_reset_device;
 	rmi4_data->irq_enable = synaptics_rmi4_irq_enable;
 
+	/*
+	 * Lock hierarchy (outermost -> innermost):
+	 * standby_ctrl_mutex -> input_dev->mutex -> rmi4_power_mutex ->
+	 * rmi4_reset_mutex ->
+	 * { rmi4_doze_mutex, rmi4_irq_mutex, rmi4_report_mutex,
+	 *   exp_data.mutex } ->
+	 * rmi4_io_ctrl_mutex
+	 */
 	mutex_init(&(rmi4_data->rmi4_reset_mutex));
 	mutex_init(&(rmi4_data->rmi4_report_mutex));
 	mutex_init(&(rmi4_data->rmi4_io_ctrl_mutex));
 	mutex_init(&(rmi4_data->rmi4_power_mutex));
 	mutex_init(&(rmi4_data->rmi4_irq_mutex));
 	mutex_init(&rmi4_data->standby_ctrl_mutex);
+	mutex_init(&rmi4_data->rmi4_doze_mutex);
 
 	platform_set_drvdata(pdev, rmi4_data);
 
@@ -4340,6 +4632,9 @@ static int synaptics_rmi4_sensor_wake(struct synaptics_rmi4_data *rmi4_data)
 	int retval;
 	unsigned char device_ctrl;
 	unsigned char no_sleep_setting = rmi4_data->no_sleep_setting;
+	const struct synaptics_dsx_board_data *bdata =
+			rmi4_data->hw_if ? rmi4_data->hw_if->board_data : NULL;
+
 	dev_info(rmi4_data->pdev->dev.parent,
 		"%s: Waking sensor\n",
 		__func__);
@@ -4373,6 +4668,59 @@ static int synaptics_rmi4_sensor_wake(struct synaptics_rmi4_data *rmi4_data)
 
 	rmi4_data->sensor_sleep = false;
 
+	if (bdata && !bdata->touchpad) {
+		mutex_lock(&rmi4_data->rmi4_doze_mutex);
+		if (rmi4_data->f01_doze_tuned && rmi4_data->f01_doze_valid &&
+				!rmi4_data->flash_prog_mode) {
+			bool restore_ok = true;
+			int rest_ret;
+
+			if (rmi4_data->f01_has_adj_doze) {
+				rest_ret = synaptics_rmi4_reg_write(rmi4_data,
+						rmi4_data->f01_doze_interval_addr,
+						&rmi4_data->orig_doze_interval,
+						sizeof(rmi4_data->orig_doze_interval));
+				if (rest_ret < 0) {
+					dev_warn(rmi4_data->pdev->dev.parent,
+							"%s: Failed to restore F01 doze interval (%d)\n",
+							__func__, rest_ret);
+					restore_ok = false;
+				} else {
+					WRITE_ONCE(rmi4_data->active_doze_interval,
+							rmi4_data->orig_doze_interval);
+				}
+
+				rest_ret = synaptics_rmi4_reg_write(rmi4_data,
+						rmi4_data->f01_wakeup_thresh_addr,
+						&rmi4_data->orig_wakeup_threshold,
+						sizeof(rmi4_data->orig_wakeup_threshold));
+				if (rest_ret < 0) {
+					dev_warn(rmi4_data->pdev->dev.parent,
+							"%s: Failed to restore F01 wakeup threshold (%d)\n",
+							__func__, rest_ret);
+					restore_ok = false;
+				}
+			}
+
+			if (rmi4_data->f01_has_adj_doze_holdoff) {
+				rest_ret = synaptics_rmi4_reg_write(rmi4_data,
+						rmi4_data->f01_doze_holdoff_addr,
+						&rmi4_data->orig_doze_holdoff,
+						sizeof(rmi4_data->orig_doze_holdoff));
+				if (rest_ret < 0) {
+					dev_warn(rmi4_data->pdev->dev.parent,
+							"%s: Failed to restore F01 doze holdoff (%d)\n",
+							__func__, rest_ret);
+					restore_ok = false;
+				}
+			}
+
+			if (restore_ok)
+				WRITE_ONCE(rmi4_data->f01_doze_tuned, false);
+		}
+		mutex_unlock(&rmi4_data->rmi4_doze_mutex);
+	}
+
 	return 0;
 }
 
@@ -4380,6 +4728,8 @@ static int synaptics_rmi4_sensor_doze(struct synaptics_rmi4_data *rmi4_data)
 {
 	int retval;
 	unsigned char device_ctrl;
+	const struct synaptics_dsx_board_data *bdata =
+			rmi4_data->hw_if ? rmi4_data->hw_if->board_data : NULL;
 
 	retval = synaptics_rmi4_reg_read(rmi4_data,
 			rmi4_data->f01_ctrl_base_addr,
@@ -4408,6 +4758,103 @@ static int synaptics_rmi4_sensor_doze(struct synaptics_rmi4_data *rmi4_data)
 	}
 
 	rmi4_data->sensor_sleep = false;
+
+	if (bdata && !bdata->touchpad) {
+		mutex_lock(&rmi4_data->rmi4_doze_mutex);
+		if (rmi4_data->f01_doze_valid && !rmi4_data->flash_prog_mode) {
+			unsigned int req_int = READ_ONCE(lp_doze_interval);
+			unsigned int req_thresh =
+					READ_ONCE(lp_doze_wakeup_thresh);
+			unsigned int req_holdoff = READ_ONCE(lp_doze_holdoff);
+			bool was_tuned = rmi4_data->f01_doze_tuned;
+			bool any_tuned = false;
+			bool all_orig = true;
+			int tune_ret;
+
+			if (rmi4_data->f01_has_adj_doze) {
+				unsigned char target_interval = (req_int == 0) ?
+					rmi4_data->orig_doze_interval :
+					(unsigned char)max_t(unsigned int,
+						rmi4_data->orig_doze_interval,
+						min_t(unsigned int,
+							req_int, 10U));
+				unsigned char target_thresh =
+					(req_thresh == 0) ?
+					rmi4_data->orig_wakeup_threshold :
+					(unsigned char)max_t(unsigned int,
+						rmi4_data->orig_wakeup_threshold,
+						min_t(unsigned int,
+							req_thresh, 255U));
+
+				if (req_int != 0 || was_tuned) {
+					tune_ret = synaptics_rmi4_reg_write(
+						rmi4_data,
+						rmi4_data->f01_doze_interval_addr,
+						&target_interval,
+						sizeof(target_interval));
+					if (tune_ret < 0) {
+						dev_warn(rmi4_data->pdev->dev.parent,
+							"%s: Failed to write F01 doze interval (%d)\n",
+							__func__, tune_ret);
+						all_orig = false;
+					} else {
+						WRITE_ONCE(rmi4_data->active_doze_interval,
+							target_interval);
+						if (req_int != 0)
+							any_tuned = true;
+					}
+				}
+
+				if (req_thresh != 0 || was_tuned) {
+					tune_ret = synaptics_rmi4_reg_write(
+						rmi4_data,
+						rmi4_data->f01_wakeup_thresh_addr,
+						&target_thresh,
+						sizeof(target_thresh));
+					if (tune_ret < 0) {
+						dev_warn(rmi4_data->pdev->dev.parent,
+							"%s: Failed to write F01 wakeup threshold (%d)\n",
+							__func__, tune_ret);
+						all_orig = false;
+					} else if (req_thresh != 0) {
+						any_tuned = true;
+					}
+				}
+			}
+
+			if (rmi4_data->f01_has_adj_doze_holdoff) {
+				unsigned char target_holdoff =
+					(req_holdoff == 0) ?
+					rmi4_data->orig_doze_holdoff :
+					(unsigned char)min_t(unsigned int,
+						rmi4_data->orig_doze_holdoff,
+						min_t(unsigned int,
+							req_holdoff, 50U));
+
+				if (req_holdoff != 0 || was_tuned) {
+					tune_ret = synaptics_rmi4_reg_write(
+						rmi4_data,
+						rmi4_data->f01_doze_holdoff_addr,
+						&target_holdoff,
+						sizeof(target_holdoff));
+					if (tune_ret < 0) {
+						dev_warn(rmi4_data->pdev->dev.parent,
+							"%s: Failed to write F01 doze holdoff (%d)\n",
+							__func__, tune_ret);
+						all_orig = false;
+					} else if (req_holdoff != 0) {
+						any_tuned = true;
+					}
+				}
+			}
+
+			if (any_tuned)
+				WRITE_ONCE(rmi4_data->f01_doze_tuned, true);
+			else if (was_tuned && all_orig)
+				WRITE_ONCE(rmi4_data->f01_doze_tuned, false);
+		}
+		mutex_unlock(&rmi4_data->rmi4_doze_mutex);
+	}
 
 	return 0;
 }
