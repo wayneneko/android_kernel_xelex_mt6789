@@ -137,11 +137,15 @@ static void transceiver_super_notify_func(struct sensor_comm_notify *n,
 static bool transceiver_wakeup_check(uint8_t action, uint8_t sensor_type)
 {
 	/*
-	 * oneshot proximity tiledetect should wakeup source when data action
+	 * oneshot proximity tiledetect should wakeup source when data action.
+	 * Per the AOSP Sensors HAL contract, SENSOR_TYPE_TILT_DETECTOR
+	 * (Type 22) is a wake-up sensor; hf_manager has no wakeup source of
+	 * its own, so pulse transceiver wakeup_src on DATA_ACTION.
 	 */
 	if (action == DATA_ACTION && (sensor_type == SENSOR_TYPE_PROXIMITY ||
 			sensor_type == SENSOR_TYPE_STEP_DETECTOR ||
 			sensor_type == SENSOR_TYPE_SIGNIFICANT_MOTION ||
+			sensor_type == SENSOR_TYPE_TILT_DETECTOR ||
 			sensor_type == SENSOR_TYPE_WAKE_GESTURE ||
 			sensor_type == SENSOR_TYPE_GLANCE_GESTURE ||
 			sensor_type == SENSOR_TYPE_PICK_UP_GESTURE ||
