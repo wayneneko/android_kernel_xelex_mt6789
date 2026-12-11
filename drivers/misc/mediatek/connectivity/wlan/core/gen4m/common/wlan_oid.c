@@ -9652,7 +9652,10 @@ wlanoidSetNetworkAddress(IN struct ADAPTER *prAdapter,
 
 		prNetworkAddress = (struct PARAM_NETWORK_ADDRESS *)
 			((unsigned long) prNetworkAddress +
-			(unsigned long) (prNetworkAddress->u2AddressLength*2 +
+			(unsigned long) (
+			(prNetworkAddress->u2AddressLength == IPV4_ADDR_LEN
+			 ? prNetworkAddress->u2AddressLength * 2
+			 : prNetworkAddress->u2AddressLength) +
 			OFFSET_OF(struct PARAM_NETWORK_ADDRESS, aucAddress)));
 	}
 
@@ -9724,8 +9727,11 @@ wlanoidSetNetworkAddress(IN struct ADAPTER *prAdapter,
 
 			prNetworkAddress = (struct PARAM_NETWORK_ADDRESS *)
 				((unsigned long)prNetworkAddress +
-				(unsigned long)(prNetworkAddress->
-				u2AddressLength*2 +
+				(unsigned long)(
+				(prNetworkAddress->u2AddressLength ==
+				 IPV4_ADDR_LEN
+				 ? prNetworkAddress->u2AddressLength * 2
+				 : prNetworkAddress->u2AddressLength) +
 				OFFSET_OF(struct PARAM_NETWORK_ADDRESS,
 				aucAddress)));
 		}
@@ -9809,7 +9815,10 @@ wlanoidSetIPv6NetworkAddress(IN struct ADAPTER *prAdapter,
 
 		prNetworkAddress = (struct PARAM_NETWORK_ADDRESS *)
 			((unsigned long) prNetworkAddress +
-			(unsigned long) (prNetworkAddress->u2AddressLength * 2 +
+			(unsigned long) (
+			(prNetworkAddress->u2AddressLength == IPV4_ADDR_LEN
+			 ? prNetworkAddress->u2AddressLength * 2
+			 : prNetworkAddress->u2AddressLength) +
 			OFFSET_OF(struct PARAM_NETWORK_ADDRESS, aucAddress)));
 	}
 
@@ -9831,6 +9840,8 @@ wlanoidSetIPv6NetworkAddress(IN struct ADAPTER *prAdapter,
 
 	if (prCmdIPv6NetworkAddressList == NULL)
 		return WLAN_STATUS_FAILURE;
+
+	kalMemZero(prCmdIPv6NetworkAddressList, u4CmdSize);
 
 	/* 4 <4> Fill P_CMD_SET_NETWORK_ADDRESS_LIST */
 	prCmdIPv6NetworkAddressList->ucBssIndex =
@@ -9866,7 +9877,10 @@ wlanoidSetIPv6NetworkAddress(IN struct ADAPTER *prAdapter,
 			prNetworkAddress = (struct PARAM_NETWORK_ADDRESS *)
 			    ((unsigned long)prNetworkAddress +
 			    (unsigned long)(
-				prNetworkAddress->u2AddressLength * 2
+				(prNetworkAddress->u2AddressLength ==
+				 IPV4_ADDR_LEN
+				 ? prNetworkAddress->u2AddressLength * 2
+				 : prNetworkAddress->u2AddressLength)
 				+ OFFSET_OF(struct PARAM_NETWORK_ADDRESS,
 				aucAddress)));
 		}

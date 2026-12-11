@@ -96,6 +96,9 @@
 #include <linux/tcp.h>
 #include <linux/ipv6.h>
 #include <net/ipv6.h>
+#if IS_ENABLED(CONFIG_IPV6)
+#include <net/addrconf.h>
+#endif
 #include <net/sch_generic.h>
 #include <linux/skbuff.h>
 #include <linux/module.h>
@@ -6748,10 +6751,12 @@ kalGetIPv6Address(IN struct net_device *prDev,
 {
 	uint32_t u4NumIPv6 = 0;
 	uint32_t u4AddrLen = IPV6_ADDR_LEN;
+	uint32_t i;
+	struct inet6_dev *prIn6Dev;
 	struct inet6_ifaddr *prIfa;
 
 	/* 4 <1> Sanity check of netDevice */
-	if (!prDev || !(prDev->ip6_ptr)) {
+	if (!prDev || u4MaxNumOfAddr == 0) {
 		DBGLOG(INIT, INFO,
 		       "IPv6 address is not available for dev(0x%p)\n", prDev);
 
@@ -6759,19 +6764,37 @@ kalGetIPv6Address(IN struct net_device *prDev,
 		return FALSE;
 	}
 
+	rcu_read_lock();
+	prIn6Dev = __in6_dev_get(prDev);
+	if (!prIn6Dev) {
+		rcu_read_unlock();
+		DBGLOG(INIT, INFO,
+		       "IPv6 address is not available for dev(0x%p)\n", prDev);
+
+		*pu4NumOfIpv6Addr = 0;
+		return FALSE;
+	}
 
 	/* 4 <2> copy the IPv6 address */
-	LIST_FOR_EACH_IPV6_ADDR(prIfa, prDev->ip6_ptr) {
+	read_lock_bh(&prIn6Dev->lock);
+	list_for_each_entry(prIfa, &prIn6Dev->addr_list, if_list) {
+		if (prIfa->flags & IFA_F_TENTATIVE)
+			continue;
+
 		kalMemCopy(&pucIpv6Addrs[u4NumIPv6 * u4AddrLen],
 			   &prIfa->addr, u4AddrLen);
 
-		DBGLOG(INIT, INFO,
-		       "IPv6 addr [%u][" IPV6STR "]\n", u4NumIPv6,
-		       IPV6TOSTR(&pucIpv6Addrs[u4NumIPv6 * u4AddrLen]));
-
-		if ((u4NumIPv6 + 1) >= u4MaxNumOfAddr)
-			break;
 		u4NumIPv6++;
+		if (u4NumIPv6 >= u4MaxNumOfAddr)
+			break;
+	}
+	read_unlock_bh(&prIn6Dev->lock);
+	rcu_read_unlock();
+
+	for (i = 0; i < u4NumIPv6; i++) {
+		DBGLOG(INIT, INFO,
+		       "IPv6 addr [%u][" IPV6STR "]\n", i,
+		       IPV6TOSTR(&pucIpv6Addrs[i * u4AddrLen]));
 	}
 
 	*pu4NumOfIpv6Addr = u4NumIPv6;
