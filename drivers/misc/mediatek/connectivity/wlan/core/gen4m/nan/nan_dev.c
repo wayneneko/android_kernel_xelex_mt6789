@@ -180,6 +180,11 @@ nanDevInit(IN struct ADAPTER *prAdapter, uint8_t ucIdx) {
 
 			SET_NET_ACTIVE(prAdapter,
 				prnanBssInfo->ucBssIndex);
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET
+			if (READ_ONCE(prAdapter->fgSuspendDropAllMc))
+				wlanSyncSuspendMcFilterInMainThread(
+					prAdapter, FALSE);
+#endif
 			prnanBssInfo->eConnectionState
 				= MEDIA_STATE_CONNECTED;
 

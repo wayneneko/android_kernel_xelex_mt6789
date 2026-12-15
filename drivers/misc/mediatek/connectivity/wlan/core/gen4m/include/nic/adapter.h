@@ -1135,6 +1135,7 @@ struct WIFI_VAR {
 	uint8_t ucAdvPws; /* enable LP multiple DTIM function, default enable */
 	uint8_t ucWowOnMdtim; /* multiple DTIM if WOW enable, default 1 */
 	uint8_t ucWowOffMdtim; /* multiple DTIM if WOW disable, default 3 */
+	uint8_t ucSuspendDropNonGlobalMc; /* drop L2 MC in suspend if no global IPv6 */
 	uint32_t u4TxHangFullDumpMode;
 
 	uint8_t u4SwTestMode;
@@ -1608,6 +1609,10 @@ struct ADAPTER {
 
 	uint32_t u4OsPacketFilter;	/* packet filter used by OS */
 	u_int8_t fgAllMulicastFilter;	/* mDNS filter used by OS */
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET
+	u_int8_t fgSuspendDropAllMc;	/* active suspend all-MC drop override */
+	unsigned long aulAisConnectJiffies[KAL_AIS_NUM]; /* RA grace timer */
+#endif
 
 	struct BSS_INFO *aprBssInfo[MAX_BSSID_NUM + 1];
 	struct BSS_INFO *prAisBssInfo[KAL_AIS_NUM];

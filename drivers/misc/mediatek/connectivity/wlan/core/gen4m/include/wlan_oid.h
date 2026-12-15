@@ -3458,6 +3458,25 @@ uint32_t wlanoidSetPacketFilter(struct ADAPTER *prAdapter,
 				void *pvSetBuffer,
 				uint32_t u4SetBufferLen);
 
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET
+u_int8_t wlanHasActiveNonAisBss(IN struct ADAPTER *prAdapter);
+
+void wlanSyncSuspendMcFilterInMainThread(IN struct ADAPTER *prAdapter,
+					 IN u_int8_t fgDropAllMc);
+
+uint32_t
+wlanoidApplySuspendMcPolicy(IN struct ADAPTER *prAdapter,
+			    IN void *pvSetBuffer,
+			    IN uint32_t u4SetBufferLen,
+			    OUT uint32_t *pu4SetInfoLen);
+
+uint32_t
+wlanoidReevalSuspendMcPolicy(IN struct ADAPTER *prAdapter,
+			     IN void *pvSetBuffer,
+			     IN uint32_t u4SetBufferLen,
+			     OUT uint32_t *pu4SetInfoLen);
+#endif
+
 uint32_t
 wlanoidQueryCurrentPacketFilter(IN struct ADAPTER
 				*prAdapter,

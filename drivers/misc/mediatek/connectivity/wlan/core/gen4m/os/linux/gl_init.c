@@ -95,6 +95,12 @@
 #if (CFG_SUPPORT_CONNINFRA == 1)
 #include "fw_log_wifi.h"
 #endif
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET && IS_ENABLED(CONFIG_IPV6)
+#include <linux/route.h>
+#include <net/addrconf.h>
+#include <net/ip6_fib.h>
+#include <net/ipv6_stubs.h>
+#endif
 
 /*******************************************************************************
  *                              C O N S T A N T S
@@ -1923,7 +1929,12 @@ static void wlanSetMulticastListWorkQueue(
 		return;
 	}
 
-	if (u4PacketFilter & PARAM_PACKET_FILTER_MULTICAST) {
+	if ((u4PacketFilter & PARAM_PACKET_FILTER_MULTICAST)
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET
+	    && !(prGlueInfo->prAdapter &&
+		 READ_ONCE(prGlueInfo->prAdapter->fgSuspendDropAllMc))
+#endif
+	) {
 		/* Prepare multicast address list */
 		struct netdev_hw_addr *ha;
 		uint8_t *prMCAddrList = NULL;
@@ -3581,6 +3592,187 @@ void wlanNetDestroy(struct wireless_dev *prWdev)
 
 }				/* end of wlanNetDestroy() */
 
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET
+#define WLAN_SUSPEND_MC_DROP_GRACE_MS	10000U
+
+static u_int8_t wlanHasIpv4Address(struct net_device *prDev)
+{
+	struct in_device *prInDev;
+	const struct in_ifaddr *prIfa;
+	u_int8_t fgHasIpv4 = FALSE;
+
+	if (!prDev)
+		return FALSE;
+
+	rcu_read_lock();
+	prInDev = __in_dev_get_rcu(prDev);
+	if (prInDev) {
+		for (prIfa = rcu_dereference(prInDev->ifa_list); prIfa;
+		     prIfa = rcu_dereference(prIfa->ifa_next)) {
+			u32 u4Addr = ntohl(prIfa->ifa_address);
+
+			if (u4Addr == 0 ||
+			    (u4Addr & 0xFFFF0000U) == 0xA9FE0000U)
+				continue;
+			fgHasIpv4 = TRUE;
+			break;
+		}
+	}
+	rcu_read_unlock();
+
+	return fgHasIpv4;
+}
+
+#if IS_ENABLED(CONFIG_IPV6)
+static u_int8_t wlanFib6TableHasDfltRoute(struct net *net,
+					  struct net_device *prDev, u32 tb_id)
+{
+	struct fib6_table *table;
+	struct fib6_info *rt;
+
+	if (!ipv6_stub || !ipv6_stub->fib6_get_table)
+		return TRUE;
+
+	table = ipv6_stub->fib6_get_table(net, tb_id);
+	if (IS_ERR_OR_NULL(table))
+		return FALSE;
+
+	for_each_fib6_node_rt_rcu(&table->tb6_root) {
+		if (rt->fib6_dst.plen != 0 || (rt->fib6_flags & RTF_REJECT))
+			continue;
+		if (rt->nh)
+			return TRUE;
+		if (rt->fib6_nh->fib_nh_dev == prDev)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+static u_int8_t wlanHasGlobalIpv6OrDfltRoute(struct net_device *prDev)
+{
+	struct inet6_dev *prIn6Dev;
+	struct inet6_ifaddr *prIfa;
+	u_int8_t fgHasGlobal = FALSE;
+
+	if (!prDev)
+		return FALSE;
+
+	rcu_read_lock();
+	prIn6Dev = __in6_dev_get(prDev);
+	if (prIn6Dev) {
+		read_lock_bh(&prIn6Dev->lock);
+		list_for_each_entry(prIfa, &prIn6Dev->addr_list, if_list) {
+			/* RFC 4291 Global Unicast 2000::/3 (excludes ULA/LL);
+			 * include tentative/deprecated GUA to fail open.
+			 */
+			if ((prIfa->addr.s6_addr[0] & 0xE0) == 0x20) {
+				fgHasGlobal = TRUE;
+				break;
+			}
+		}
+		read_unlock_bh(&prIn6Dev->lock);
+
+		if (!fgHasGlobal) {
+			int sysctl = READ_ONCE(prIn6Dev->cnf.accept_ra_rt_table);
+			u32 tb_id;
+
+			if (sysctl == 0)
+				tb_id = RT6_TABLE_DFLT;
+			else if (sysctl > 0)
+				tb_id = (u32)sysctl;
+			else if (sysctl != INT_MIN)
+				tb_id = (u32)prDev->ifindex + (u32)(-sysctl);
+			else
+				tb_id = RT6_TABLE_DFLT;
+
+			if (wlanFib6TableHasDfltRoute(dev_net(prDev),
+						       prDev, tb_id))
+				fgHasGlobal = TRUE;
+			else if (tb_id != RT6_TABLE_MAIN &&
+				 wlanFib6TableHasDfltRoute(dev_net(prDev),
+							    prDev,
+							    RT6_TABLE_MAIN))
+				fgHasGlobal = TRUE;
+		}
+	}
+	rcu_read_unlock();
+
+	return fgHasGlobal;
+}
+#else
+static u_int8_t wlanHasGlobalIpv6OrDfltRoute(struct net_device *prDev)
+{
+	return FALSE;
+}
+#endif
+
+u_int8_t wlanCanDropMcInSuspend(struct GLUE_INFO *prGlueInfo)
+{
+	struct ADAPTER *prAdapter;
+	uint32_t u4Idx;
+	u_int8_t fgAnyConnected = FALSE;
+
+	if (!prGlueInfo || !prGlueInfo->prAdapter ||
+	    !READ_ONCE(prGlueInfo->fgIsInSuspendMode) ||
+	    !prGlueInfo->prAdapter->rWifiVar.ucSuspendDropNonGlobalMc)
+		return FALSE;
+
+	prAdapter = prGlueInfo->prAdapter;
+	if (wlanHasActiveNonAisBss(prAdapter))
+		return FALSE;
+
+	for (u4Idx = 0; u4Idx < KAL_AIS_NUM; u4Idx++) {
+		struct net_device *prDev;
+		unsigned long ulConnectJiffies;
+
+		if (kalGetMediaStateIndicated(prGlueInfo, u4Idx) !=
+		    MEDIA_STATE_CONNECTED)
+			continue;
+
+		ulConnectJiffies =
+			READ_ONCE(prAdapter->aulAisConnectJiffies[u4Idx]);
+		if (ulConnectJiffies != 0) {
+			if (time_before(jiffies,
+					ulConnectJiffies +
+					msecs_to_jiffies(
+						WLAN_SUSPEND_MC_DROP_GRACE_MS)))
+				return FALSE;
+			WRITE_ONCE(prAdapter->aulAisConnectJiffies[u4Idx], 0);
+		}
+
+		prDev = wlanGetNetDev(prGlueInfo, u4Idx);
+		if (!prDev)
+			return FALSE;
+
+		/* Require active IPv4 and no global IPv6 / IPv6 default route */
+		if (!wlanHasIpv4Address(prDev))
+			return FALSE;
+		if (wlanHasGlobalIpv6OrDfltRoute(prDev))
+			return FALSE;
+
+		fgAnyConnected = TRUE;
+	}
+
+	return fgAnyConnected;
+}
+
+void wlanSuspendMcRestoreWorker(struct work_struct *work)
+{
+	struct GLUE_INFO *prGlueInfo =
+		container_of(work, struct GLUE_INFO, rSuspendMcRestoreWork);
+	uint32_t u4SetInfoLen = 0;
+
+	if (!prGlueInfo || !prGlueInfo->prAdapter ||
+	    !READ_ONCE(prGlueInfo->u4ReadyFlag) ||
+	    kalIsHalted() || kalIsResetting())
+		return;
+
+	kalIoctl(prGlueInfo, wlanoidReevalSuspendMcPolicy,
+		 NULL, 0, FALSE, FALSE, TRUE, &u4SetInfoLen);
+}
+#endif
+
 void wlanSetSuspendMode(struct GLUE_INFO *prGlueInfo,
 			u_int8_t fgEnable)
 {
@@ -3588,21 +3780,59 @@ void wlanSetSuspendMode(struct GLUE_INFO *prGlueInfo,
 	uint32_t u4PacketFilter = 0;
 	uint32_t u4SetInfoLen = 0;
 	uint32_t u4Idx = 0;
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET
+	u_int8_t fgUseSmartSuspendMc = FALSE;
+	u_int8_t fgAppliedSmartSuspend = FALSE;
+#endif
 
-	if (!prGlueInfo)
+	if (!prGlueInfo || !prGlueInfo->prAdapter)
 		return;
 
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET
+	fgUseSmartSuspendMc =
+		(prGlueInfo->prAdapter->rWifiVar.ucSuspendDropNonGlobalMc != 0);
+	if (fgUseSmartSuspendMc) {
+		if (READ_ONCE(prGlueInfo->fgIsInSuspendMode)) {
+			u_int8_t fgAllowDrop = fgEnable;
+
+			if (kalIoctl(prGlueInfo,
+				     wlanoidApplySuspendMcPolicy,
+				     &fgAllowDrop, sizeof(fgAllowDrop),
+				     FALSE, FALSE, TRUE,
+				     &u4SetInfoLen) == WLAN_STATUS_SUCCESS) {
+				fgAppliedSmartSuspend = TRUE;
+			} else {
+				DBGLOG(INIT, ERROR,
+				       "apply suspend MC policy failed.\n");
+				WRITE_ONCE(
+					prGlueInfo->prAdapter->fgSuspendDropAllMc,
+					FALSE);
+			}
+		} else {
+			WRITE_ONCE(prGlueInfo->prAdapter->fgSuspendDropAllMc,
+				   FALSE);
+		}
+	}
+#endif
 
 	for (u4Idx = 0; u4Idx < KAL_AIS_NUM; u4Idx++) {
 		prDev = wlanGetNetDev(prGlueInfo, u4Idx);
 		if (!prDev)
 			continue;
 
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET
+		if (fgAppliedSmartSuspend) {
+			kalSetNetAddressFromInterface(prGlueInfo, prDev,
+						      fgEnable);
+			wlanNotifyFwSuspend(prGlueInfo, prDev, fgEnable);
+			continue;
+		}
+#endif
+
 		/* new filter should not include p2p mask */
+		u4PacketFilter = prGlueInfo->prAdapter->u4OsPacketFilter;
 #if CFG_ENABLE_WIFI_DIRECT_CFG_80211
-		u4PacketFilter =
-			prGlueInfo->prAdapter->u4OsPacketFilter &
-			(~PARAM_PACKET_FILTER_P2P_MASK);
+		u4PacketFilter &= (~PARAM_PACKET_FILTER_P2P_MASK);
 #endif
 		if (kalIoctl(prGlueInfo,
 			wlanoidSetCurrentPacketFilter,
@@ -3614,10 +3844,13 @@ void wlanSetSuspendMode(struct GLUE_INFO *prGlueInfo,
 #if !CFG_SUPPORT_DROP_ALL_MC_PACKET
 		if (fgEnable) {
 			/* Prepare IPv6 RA packet when suspend */
-			uint8_t MC_address[ETH_ALEN] = {0x33, 0x33, 0, 0, 0, 1};
+			uint8_t MC_address[ETH_ALEN] = {
+				0x33, 0x33, 0, 0, 0, 1
+			};
 
 			kalIoctl(prGlueInfo,
-				wlanoidSetMulticastList, MC_address, ETH_ALEN,
+				wlanoidSetMulticastList,
+				MC_address, ETH_ALEN,
 				FALSE, FALSE, TRUE, &u4SetInfoLen);
 		} else if (u4PacketFilter & PARAM_PACKET_FILTER_MULTICAST) {
 			/* Prepare multicast address list when resume */
@@ -3656,9 +3889,20 @@ void wlanSetSuspendMode(struct GLUE_INFO *prGlueInfo,
 
 			up(&g_halt_sem);
 
-			kalIoctl(prGlueInfo, wlanoidSetMulticastList,
-				prMCAddrList, (i * ETH_ALEN), FALSE, FALSE,
-				TRUE, &u4SetInfoLen);
+			if (fgUseSmartSuspendMc) {
+				uint8_t ucBssIdx = wlanGetBssIdx(prDev);
+
+				if (IS_BSS_INDEX_VALID(ucBssIdx))
+					kalIoctlByBssIdx(prGlueInfo,
+						wlanoidSetMulticastList,
+						prMCAddrList, (i * ETH_ALEN),
+						FALSE, FALSE, TRUE,
+						&u4SetInfoLen, ucBssIdx);
+			} else {
+				kalIoctl(prGlueInfo, wlanoidSetMulticastList,
+					prMCAddrList, (i * ETH_ALEN),
+					FALSE, FALSE, TRUE, &u4SetInfoLen);
+			}
 
 			kalMemFree(prMCAddrList, VIR_MEM_TYPE,
 				MAX_NUM_GROUP_ADDR * ETH_ALEN);
@@ -4910,6 +5154,10 @@ static int32_t wlanOnPreNetRegister(struct GLUE_INFO *prGlueInfo,
 		}
 		INIT_DELAYED_WORK(&prGlueInfo->rRxPktDeAggWork,
 				halDeAggRxPktWorker);
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET
+		INIT_WORK(&prGlueInfo->rSuspendMcRestoreWork,
+			  wlanSuspendMcRestoreWorker);
+#endif
 	}
 	INIT_WORK(&prGlueInfo->rTxMsduFreeWork, kalFreeTxMsduWorker);
 
@@ -5414,6 +5662,13 @@ static int32_t wlanOffAtReset(void)
 
 	wlanOffStopWlanThreads(prGlueInfo);
 
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET
+	cancel_work_sync(&prGlueInfo->rSuspendMcRestoreWork);
+	WRITE_ONCE(prAdapter->fgSuspendDropAllMc, FALSE);
+	kalMemZero(prAdapter->aulAisConnectJiffies,
+		   sizeof(prAdapter->aulAisConnectJiffies));
+#endif
+
 #if CFG_SUPPORT_RX_GRO
 	kalGROTimerUninit(prAdapter);
 #endif /* CFG_SUPPORT_RX_GRO */
@@ -5912,6 +6167,9 @@ static int32_t wlanProbe(void *pvData, void *pvDriverData)
 			wlanNetUnregister(prWdev);
 			/* Unregister notifier callback */
 			wlanUnregisterInetAddrNotifier();
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET
+			cancel_work_sync(&prGlueInfo->rSuspendMcRestoreWork);
+#endif
 		case NET_REGISTER_FAIL:
 			set_bit(GLUE_FLAG_HALT_BIT, &prGlueInfo->ulFlag);
 #if CFG_SUPPORT_MULTITHREAD
@@ -6138,6 +6396,10 @@ static void wlanRemove(void)
 	cancel_delayed_work_sync(&prGlueInfo->rRxPktDeAggWork);
 
 	wlanOffStopWlanThreads(prGlueInfo);
+
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET
+	cancel_work_sync(&prGlueInfo->rSuspendMcRestoreWork);
+#endif
 
 	if (HAL_IS_TX_DIRECT(prAdapter)) {
 		if (prAdapter->fgTxDirectInited) {

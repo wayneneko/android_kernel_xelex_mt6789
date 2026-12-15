@@ -1744,6 +1744,16 @@ uint32_t nicActivateNetworkEx(IN struct ADAPTER *prAdapter,
 	       prBssInfo->ucBMCWlanIndex, prBssInfo->eNetworkType);
 #endif
 
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET
+	if (!IS_BSS_AIS(prBssInfo) &&
+	    READ_ONCE(prAdapter->fgSuspendDropAllMc)) {
+		DBGLOG(NIC, INFO,
+		       "Non-AIS BSS %u activated in suspend, restore MC filter\n",
+		       ucBssIndex);
+		wlanSyncSuspendMcFilterInMainThread(prAdapter, FALSE);
+	}
+#endif
+
 	return wlanSendSetQueryCmd(prAdapter,
 				   CMD_ID_BSS_ACTIVATE_CTRL,
 				   TRUE,

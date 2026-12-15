@@ -8175,8 +8175,9 @@ wlanoidSetMulticastList(IN struct ADAPTER *prAdapter,
 					    MAC_ADDR_LEN;
 	rCmdMacMcastAddr.ucBssIndex =
 		ucBssIndex;
-	kalMemCopy(rCmdMacMcastAddr.arAddress, pvSetBuffer,
-		   u4SetBufferLen);
+	if (u4SetBufferLen)
+		kalMemCopy(rCmdMacMcastAddr.arAddress, pvSetBuffer,
+			   u4SetBufferLen);
 	DBGLOG(OID, INFO,
 		"MCAST white list: total=%d MAC0="MACSTR" MAC1="MACSTR
 		" MAC2="MACSTR" MAC3="MACSTR" MAC4="MACSTR"\n",
@@ -8460,6 +8461,184 @@ wlanoidSetCurrentPacketFilter(IN struct ADAPTER *prAdapter,
 	}
 }				/* wlanoidSetCurrentPacketFilter */
 
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET
+u_int8_t wlanHasActiveNonAisBss(IN struct ADAPTER *prAdapter)
+{
+	uint8_t ucIdx;
+	uint8_t ucMaxBssIdx;
+
+	if (!prAdapter)
+		return FALSE;
+
+	ucMaxBssIdx = prAdapter->ucHwBssIdNum;
+	if (ucMaxBssIdx > MAX_BSSID_NUM)
+		ucMaxBssIdx = MAX_BSSID_NUM;
+
+	for (ucIdx = 0; ucIdx <= ucMaxBssIdx; ucIdx++) {
+		struct BSS_INFO *prBssInfo = prAdapter->aprBssInfo[ucIdx];
+
+		if (prBssInfo && IS_BSS_ACTIVE(prBssInfo) &&
+		    !IS_BSS_AIS(prBssInfo))
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+static void wlanSendSuspendMcastAllAisInMainThread(
+	IN struct ADAPTER *prAdapter, IN u_int8_t fgDropAllMc)
+{
+	struct CMD_MAC_MCAST_ADDR rCmdMacMcastAddr;
+	uint8_t aucRaMc[MAC_ADDR_LEN] = {0x33, 0x33, 0, 0, 0, 1};
+	uint32_t u4Idx;
+
+	if (!prAdapter || !prAdapter->prGlueInfo ||
+	    prAdapter->rAcpiState == ACPI_STATE_D3 ||
+	    wlanIsChipAssert(prAdapter) ||
+	    kalIsHalted() || kalIsResetting() ||
+	    READ_ONCE(prAdapter->prGlueInfo->u4ReadyFlag) == 0)
+		return;
+
+	for (u4Idx = 0; u4Idx < KAL_AIS_NUM; u4Idx++) {
+		struct BSS_INFO *prBssInfo = aisGetAisBssInfo(prAdapter, u4Idx);
+		uint8_t ucBssIdx;
+
+		if (!prBssInfo)
+			continue;
+		ucBssIdx = prBssInfo->ucBssIndex;
+		if (!IS_BSS_INDEX_VALID(ucBssIdx))
+			continue;
+
+		kalMemZero(&rCmdMacMcastAddr, sizeof(rCmdMacMcastAddr));
+		rCmdMacMcastAddr.ucBssIndex = ucBssIdx;
+		if (!fgDropAllMc) {
+			rCmdMacMcastAddr.u4NumOfGroupAddr = 1;
+			kalMemCopy(rCmdMacMcastAddr.arAddress[0],
+				   aucRaMc, MAC_ADDR_LEN);
+		}
+		DBGLOG(OID, INFO,
+			"MCAST white list: total=%d MAC0=" MACSTR
+			" MAC1=" MACSTR " MAC2=" MACSTR " MAC3=" MACSTR
+			" MAC4=" MACSTR "\n",
+			rCmdMacMcastAddr.u4NumOfGroupAddr,
+			MAC2STR(rCmdMacMcastAddr.arAddress[0]),
+			MAC2STR(rCmdMacMcastAddr.arAddress[1]),
+			MAC2STR(rCmdMacMcastAddr.arAddress[2]),
+			MAC2STR(rCmdMacMcastAddr.arAddress[3]),
+			MAC2STR(rCmdMacMcastAddr.arAddress[4]));
+		wlanSendSetQueryCmd(prAdapter,
+				    CMD_ID_MAC_MCAST_ADDR,
+				    TRUE,
+				    FALSE,
+				    FALSE,
+				    nicCmdEventSetCommon,
+				    nicOidCmdTimeoutCommon,
+				    sizeof(struct CMD_MAC_MCAST_ADDR),
+				    (uint8_t *)&rCmdMacMcastAddr,
+				    NULL, 0);
+	}
+}
+
+void wlanSyncSuspendMcFilterInMainThread(IN struct ADAPTER *prAdapter,
+					 IN u_int8_t fgDropAllMc)
+{
+	struct GLUE_INFO *prGlueInfo;
+	struct CMD_RX_PACKET_FILTER rSetRxPacketFilter;
+
+	if (!prAdapter || !prAdapter->prGlueInfo)
+		return;
+
+	prGlueInfo = prAdapter->prGlueInfo;
+
+	if (!READ_ONCE(prGlueInfo->fgIsInSuspendMode) ||
+	    prAdapter->rAcpiState == ACPI_STATE_D3 ||
+	    wlanIsChipAssert(prAdapter) ||
+	    kalIsHalted() || kalIsResetting() ||
+	    READ_ONCE(prGlueInfo->u4ReadyFlag) == 0) {
+		WRITE_ONCE(prAdapter->fgSuspendDropAllMc, FALSE);
+		return;
+	}
+
+	WRITE_ONCE(prAdapter->fgSuspendDropAllMc, fgDropAllMc);
+
+	kalMemZero(&rSetRxPacketFilter, sizeof(rSetRxPacketFilter));
+	rSetRxPacketFilter.u4RxPacketFilter = prAdapter->u4OsPacketFilter;
+	wlanoidSetPacketFilter(prAdapter, &rSetRxPacketFilter,
+			       FALSE, NULL, 0);
+	wlanSendSuspendMcastAllAisInMainThread(
+		prAdapter, READ_ONCE(prAdapter->fgSuspendDropAllMc));
+}
+
+uint32_t
+wlanoidApplySuspendMcPolicy(IN struct ADAPTER *prAdapter,
+			    IN void *pvSetBuffer,
+			    IN uint32_t u4SetBufferLen,
+			    OUT uint32_t *pu4SetInfoLen)
+{
+	struct GLUE_INFO *prGlueInfo;
+	u_int8_t fgAllowDrop = TRUE;
+	u_int8_t fgDropMc = FALSE;
+
+	ASSERT(prAdapter);
+	ASSERT(pu4SetInfoLen);
+
+	*pu4SetInfoLen = u4SetBufferLen;
+	prGlueInfo = prAdapter->prGlueInfo;
+	if (!prGlueInfo)
+		return WLAN_STATUS_FAILURE;
+
+	if (prAdapter->rAcpiState == ACPI_STATE_D3 ||
+	    wlanIsChipAssert(prAdapter) ||
+	    kalIsHalted() || kalIsResetting())
+		return WLAN_STATUS_ADAPTER_NOT_READY;
+
+	if (pvSetBuffer && u4SetBufferLen >= sizeof(u_int8_t))
+		fgAllowDrop = *(u_int8_t *)pvSetBuffer;
+
+	if (fgAllowDrop && READ_ONCE(prGlueInfo->fgIsInSuspendMode))
+		fgDropMc = wlanCanDropMcInSuspend(prGlueInfo);
+
+	DBGLOG(REQ, INFO, "%s: suspend MC drop=%u\n", __func__, fgDropMc);
+	wlanSyncSuspendMcFilterInMainThread(prAdapter, fgDropMc);
+
+	return WLAN_STATUS_SUCCESS;
+}
+
+uint32_t
+wlanoidReevalSuspendMcPolicy(IN struct ADAPTER *prAdapter,
+			     IN void *pvSetBuffer,
+			     IN uint32_t u4SetBufferLen,
+			     OUT uint32_t *pu4SetInfoLen)
+{
+	struct GLUE_INFO *prGlueInfo;
+
+	ASSERT(prAdapter);
+	ASSERT(pu4SetInfoLen);
+
+	*pu4SetInfoLen = u4SetBufferLen;
+	prGlueInfo = prAdapter->prGlueInfo;
+	if (!prGlueInfo)
+		return WLAN_STATUS_FAILURE;
+
+	if (!READ_ONCE(prAdapter->fgSuspendDropAllMc))
+		return WLAN_STATUS_SUCCESS;
+
+	if (!READ_ONCE(prGlueInfo->fgIsInSuspendMode)) {
+		WRITE_ONCE(prAdapter->fgSuspendDropAllMc, FALSE);
+		return WLAN_STATUS_SUCCESS;
+	}
+
+	if (!wlanCanDropMcInSuspend(prGlueInfo)) {
+		DBGLOG(REQ, INFO,
+		       "%s: suspend MC drop revoked, restore RA filter\n",
+		       __func__);
+		wlanSyncSuspendMcFilterInMainThread(prAdapter, FALSE);
+	}
+
+	return WLAN_STATUS_SUCCESS;
+}
+#endif
+
 uint32_t wlanoidSetPacketFilter(struct ADAPTER *prAdapter,
 				void *pvPacketFiltr,
 				u_int8_t fgIsOid, void *pvSetBuffer,
@@ -8475,10 +8654,36 @@ uint32_t wlanoidSetPacketFilter(struct ADAPTER *prAdapter,
 			  PARAM_PACKET_FILTER_ALL_MULTICAST);
 #else
 	if (prAdapter->prGlueInfo->fgIsInSuspendMode) {
-		prSetRxPacketFilter->u4RxPacketFilter &=
-			~(PARAM_PACKET_FILTER_ALL_MULTICAST);
-		prSetRxPacketFilter->u4RxPacketFilter |=
-			(PARAM_PACKET_FILTER_MULTICAST);
+		if (READ_ONCE(prAdapter->fgSuspendDropAllMc)) {
+			uint32_t u4Idx;
+			u_int8_t fgConnected = FALSE;
+
+			for (u4Idx = 0; u4Idx < KAL_AIS_NUM; u4Idx++) {
+				if (kalGetMediaStateIndicated(
+						prAdapter->prGlueInfo, u4Idx) ==
+						MEDIA_STATE_CONNECTED) {
+					fgConnected = TRUE;
+					break;
+				}
+			}
+			if (!fgConnected || wlanHasActiveNonAisBss(prAdapter)) {
+				WRITE_ONCE(prAdapter->fgSuspendDropAllMc,
+					   FALSE);
+				wlanSendSuspendMcastAllAisInMainThread(
+					prAdapter, FALSE);
+			}
+		}
+
+		if (READ_ONCE(prAdapter->fgSuspendDropAllMc)) {
+			prSetRxPacketFilter->u4RxPacketFilter &=
+				~(PARAM_PACKET_FILTER_MULTICAST |
+				  PARAM_PACKET_FILTER_ALL_MULTICAST);
+		} else {
+			prSetRxPacketFilter->u4RxPacketFilter &=
+				~(PARAM_PACKET_FILTER_ALL_MULTICAST);
+			prSetRxPacketFilter->u4RxPacketFilter |=
+				(PARAM_PACKET_FILTER_MULTICAST);
+		}
 	}
 #endif
 	DBGLOG(OID, TRACE,

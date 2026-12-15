@@ -7883,6 +7883,9 @@ void wlanInitFeatureOption(IN struct ADAPTER *prAdapter)
 					prAdapter, "WowOnMdtim", 1);
 	prWifiVar->ucWowOffMdtim = (uint8_t) wlanCfgGetUint32(
 					prAdapter, "WowOffMdtim", 3);
+	prWifiVar->ucSuspendDropNonGlobalMc = (uint8_t) wlanCfgGetUint32(
+					prAdapter, "SuspendDropNonGlobalMc",
+					FEATURE_DISABLED);
 
 #if CFG_WOW_SUPPORT
 	prAdapter->rWowCtrl.fgWowEnable = (uint8_t) wlanCfgGetUint32(

@@ -750,6 +750,9 @@ struct GLUE_INFO {
 
 	struct work_struct rTxMsduFreeWork;
 	struct delayed_work rRxPktDeAggWork;
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET
+	struct work_struct rSuspendMcRestoreWork;
+#endif
 
 	struct timer_list tickfn;
 #if CFG_SUPPORT_TPENHANCE_MODE
@@ -1437,6 +1440,10 @@ uint32_t wlanGetDriverDbgLevel(IN uint32_t u4DbgIdx,
 
 void wlanSetSuspendMode(struct GLUE_INFO *prGlueInfo,
 			u_int8_t fgEnable);
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET
+u_int8_t wlanCanDropMcInSuspend(struct GLUE_INFO *prGlueInfo);
+void wlanSuspendMcRestoreWorker(struct work_struct *work);
+#endif
 
 void wlanGetConfig(struct ADAPTER *prAdapter);
 

@@ -82,6 +82,10 @@
 #include "precomp.h"
 #include "gl_os.h"
 
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET && IS_ENABLED(CONFIG_IPV6)
+#include <net/addrconf.h>
+#endif
+
 #if CFG_ENABLE_EARLY_SUSPEND
 #include <linux/earlysuspend.h>
 #endif
@@ -157,6 +161,23 @@ static int wlan_netdev_notifier_call(struct notifier_block *nb,
  *                              F U N C T I O N S
  *******************************************************************************
  */
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET
+static u_int8_t wlanIsOwnedAisDev(struct net_device *prDev)
+{
+	uint32_t u4Idx;
+
+	if (!prDev)
+		return FALSE;
+
+	for (u4Idx = 0; u4Idx < KAL_AIS_NUM; u4Idx++) {
+		if (gprWdev[u4Idx] && gprWdev[u4Idx]->netdev == prDev)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+#endif
+
 #if 1
 static int netdev_event(struct notifier_block *nb,
 			unsigned long notification, void *ptr)
@@ -200,51 +221,61 @@ static int netdev_event(struct notifier_block *nb,
 
 	kalSetNetAddressFromInterface(prGlueInfo, prDev, TRUE);
 
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET
+	if (notification == NETDEV_DOWN &&
+	    wlanIsOwnedAisDev(prDev) &&
+	    READ_ONCE(prGlueInfo->u4ReadyFlag) &&
+	    !kalIsHalted() && !kalIsResetting() &&
+	    prGlueInfo->prAdapter &&
+	    READ_ONCE(prGlueInfo->prAdapter->rWifiVar.ucSuspendDropNonGlobalMc) &&
+	    (READ_ONCE(prGlueInfo->prAdapter->fgSuspendDropAllMc) ||
+	     READ_ONCE(prGlueInfo->fgIsInSuspendMode))) {
+		schedule_work(&prGlueInfo->rSuspendMcRestoreWork);
+	}
+#endif
+
 	return NOTIFY_DONE;
 
 }
 #endif
-#if 0				/* CFG_SUPPORT_PASSPOINT */
+#if CFG_ENABLE_NET_DEV_NOTIFY && !CFG_SUPPORT_DROP_ALL_MC_PACKET && \
+	IS_ENABLED(CONFIG_IPV6)
 static int net6dev_event(struct notifier_block *nb,
 			 unsigned long notification, void *ptr)
 {
 	struct inet6_ifaddr *ifa = (struct inet6_ifaddr *)ptr;
-	struct net_device *prDev = ifa->idev->dev;
+	struct net_device *prDev;
 	struct GLUE_INFO *prGlueInfo = NULL;
 
-	if (prDev == NULL) {
-		DBGLOG(REQ, INFO, "net6dev_event: device is empty.\n");
+	if (notification != NETDEV_UP || !ifa || !ifa->idev)
 		return NOTIFY_DONE;
-	}
 
-	if ((strncmp(prDev->name, "p2p", 3) != 0)
-	    && (strncmp(prDev->name, "wlan", 4) != 0)) {
-		DBGLOG(REQ, INFO, "net6dev_event: xxx\n");
+	/* Only Global Unicast 2000::/3 can revoke suspend MC drop */
+	if ((ifa->addr.s6_addr[0] & 0xE0) != 0x20)
 		return NOTIFY_DONE;
-	}
 
-	if (strncmp(prDev->name, "p2p", 3) == 0) {
-		/* because we store the address of prGlueInfo in p2p's private
-		 * date of net device
-		 */
-		/* *((P_GLUE_INFO_T *) netdev_priv(
-		 *        prGlueInfo->prP2PInfo[0]->prDevHandler)) = prGlueInfo;
-		 */
-		prGlueInfo = *((struct GLUE_INFO **) netdev_priv(prDev));
-	} else {		/* wlan0 */
-		prGlueInfo = (struct GLUE_INFO *) netdev_priv(prDev);
-	}
-
-	if (prGlueInfo == NULL) {
-		DBGLOG(REQ, INFO, "netdev_event: prGlueInfo is empty.\n");
+	prDev = ifa->idev->dev;
+	if (!wlanIsOwnedAisDev(prDev))
 		return NOTIFY_DONE;
-	}
-	/* printk(KERN_INFO "[net6dev_event] IPV6_DAD is unlock now!!\n"); */
-	prGlueInfo->fgIs6Dad = FALSE;
+
+	prGlueInfo = *((struct GLUE_INFO **) netdev_priv(prDev));
+	if (!prGlueInfo || !READ_ONCE(prGlueInfo->u4ReadyFlag) ||
+	    kalIsHalted() || kalIsResetting() ||
+	    !prGlueInfo->prAdapter ||
+	    !READ_ONCE(prGlueInfo->prAdapter->rWifiVar.ucSuspendDropNonGlobalMc))
+		return NOTIFY_DONE;
+
+	if (READ_ONCE(prGlueInfo->prAdapter->fgSuspendDropAllMc) ||
+	    READ_ONCE(prGlueInfo->fgIsInSuspendMode))
+		schedule_work(&prGlueInfo->rSuspendMcRestoreWork);
 
 	return NOTIFY_DONE;
 }
-#endif /* CFG_SUPPORT_PASSPOINT */
+
+static struct notifier_block inet6addr_notifier = {
+	.notifier_call = net6dev_event,
+};
+#endif
 
 #if 1       /* unused  */
 static struct notifier_block inetaddr_notifier = {
@@ -252,20 +283,14 @@ static struct notifier_block inetaddr_notifier = {
 };
 #endif
 
-#if 0				/* CFG_SUPPORT_PASSPOINT */
-static struct notifier_block inet6addr_notifier = {
-	.notifier_call = net6dev_event,
-};
-#endif /* CFG_SUPPORT_PASSPOINT */
-
 void wlanRegisterInetAddrNotifier(void)
 {
 #if CFG_ENABLE_NET_DEV_NOTIFY
 
 	register_inetaddr_notifier(&inetaddr_notifier);
-#if 0				/* CFG_SUPPORT_PASSPOINT */
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET && IS_ENABLED(CONFIG_IPV6)
 	register_inet6addr_notifier(&inet6addr_notifier);
-#endif /* CFG_SUPPORT_PASSPOINT */
+#endif
 
 #endif
 }
@@ -275,9 +300,9 @@ void wlanUnregisterInetAddrNotifier(void)
 #if CFG_ENABLE_NET_DEV_NOTIFY
 
 	unregister_inetaddr_notifier(&inetaddr_notifier);
-#if 0				/* CFG_SUPPORT_PASSPOINT */
-	unregister_inetaddr_notifier(&inet6addr_notifier);
-#endif /* CFG_SUPPORT_PASSPOINT */
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET && IS_ENABLED(CONFIG_IPV6)
+	unregister_inet6addr_notifier(&inet6addr_notifier);
+#endif
 
 #endif
 }

@@ -1640,6 +1640,17 @@ kalIndicateStatusAndComplete(IN struct GLUE_INFO
 		kalSetMediaStateIndicated(prGlueInfo,
 			MEDIA_STATE_CONNECTED,
 			ucBssIndex);
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET
+		if (ucBssIndex < KAL_AIS_NUM) {
+			unsigned long ulNow = jiffies;
+
+			WRITE_ONCE(prAdapter->aulAisConnectJiffies[ucBssIndex],
+				   ulNow ? ulNow : 1UL);
+			if (READ_ONCE(prAdapter->fgSuspendDropAllMc))
+				wlanSyncSuspendMcFilterInMainThread(
+					prAdapter, FALSE);
+		}
+#endif
 
 		/* indicate assoc event */
 		SET_IOCTL_BSSIDX(prGlueInfo->prAdapter, ucBssIndex);
@@ -2049,6 +2060,13 @@ kalIndicateStatusAndComplete(IN struct GLUE_INFO
 		kalSetMediaStateIndicated(prGlueInfo,
 			MEDIA_STATE_DISCONNECTED,
 			ucBssIndex);
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET
+		if (ucBssIndex < KAL_AIS_NUM)
+			WRITE_ONCE(prAdapter->aulAisConnectJiffies[ucBssIndex],
+				   0);
+		if (READ_ONCE(prAdapter->fgSuspendDropAllMc))
+			wlanSyncSuspendMcFilterInMainThread(prAdapter, FALSE);
+#endif
 
 		/* Check SAP channel */
 		p2pFuncSwitchSapChannel(prGlueInfo->prAdapter);
@@ -2271,6 +2289,13 @@ kalIndicateStatusAndComplete(IN struct GLUE_INFO
 		kalSetMediaStateIndicated(prGlueInfo,
 			MEDIA_STATE_DISCONNECTED,
 			ucBssIndex);
+#if !CFG_SUPPORT_DROP_ALL_MC_PACKET
+		if (ucBssIndex < KAL_AIS_NUM)
+			WRITE_ONCE(prAdapter->aulAisConnectJiffies[ucBssIndex],
+				   0);
+		if (READ_ONCE(prAdapter->fgSuspendDropAllMc))
+			wlanSyncSuspendMcFilterInMainThread(prAdapter, FALSE);
+#endif
 
 		/* Check SAP channel */
 		p2pFuncSwitchSapChannel(prGlueInfo->prAdapter);
