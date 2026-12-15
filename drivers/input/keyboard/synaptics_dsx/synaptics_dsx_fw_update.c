@@ -1092,14 +1092,12 @@ static int fwu_start_reflash(struct synaptics_rmi4_fwu_handle *fwu)
 	const struct firmware *fw_entry = NULL;
 	struct synaptics_rmi4_data *rmi4_data = fwu->rmi4_data;
 
-	if (rmi4_data->sensor_sleep) {
+	if (synaptics_rmi4_fwu_stay_awake_acquire(rmi4_data) < 0) {
 		dev_err(rmi4_data->pdev->dev.parent,
-				"%s: Sensor sleeping\n",
+				"%s: Sensor sleeping or suspended\n",
 				__func__);
 		return -ENODEV;
 	}
-
-	rmi4_data->stay_awake = true;
 
 	pr_notice("%s: Start of reflash process\n", __func__);
 
@@ -1191,7 +1189,7 @@ exit2:
 
 	pr_notice("%s: End of reflash process\n", __func__);
 
-	rmi4_data->stay_awake = false;
+	synaptics_rmi4_fwu_stay_awake_release(rmi4_data);
 
 	return retval;
 }

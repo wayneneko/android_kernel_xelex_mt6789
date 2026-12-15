@@ -33,6 +33,11 @@
 #include <linux/fb.h>
 #endif
 #include <linux/completion.h>
+#include <linux/spinlock.h>
+#include <linux/wait.h>
+#if IS_ENABLED(CONFIG_DRM_MEDIATEK) && IS_ENABLED(CONFIG_DRM_MEDIATEK_V2)
+#include "mtk_disp_notify.h"
+#endif
 
 #if (LINUX_VERSION_CODE > KERNEL_VERSION(2, 6, 38))
 #define KERNEL_ABOVE_2_6_38
@@ -202,6 +207,7 @@ struct synaptics_rmi4_f12_extra_data {
 	unsigned char ctrl20_offset;
 	unsigned char ctrl27_offset;
 	unsigned char ctrl36_offset;
+	bool has_ctrl20;
 };
 
 /*
@@ -376,6 +382,22 @@ struct synaptics_rmi4_data {
 	struct work_struct irq_work;
 	bool   ignore_touch;
 
+	/* display-driven power management state */
+	struct mutex sysfs_pm_mutex;
+	spinlock_t pm_state_lock;
+	wait_queue_head_t pm_wait;
+	struct workqueue_struct *pm_workqueue;
+	struct work_struct resume_work;
+	bool display_blanked;
+	bool pm_suspended;
+	bool manual_suspend;
+	bool suspend_req;
+	bool removing;
+#if IS_ENABLED(CONFIG_DRM_MEDIATEK) && IS_ENABLED(CONFIG_DRM_MEDIATEK_V2)
+	struct notifier_block disp_notifier;
+	bool disp_notifier_registered;
+#endif
+
 	/* key mode support */
 	bool key_mode_enable;
 	unsigned int key_x_threshold;
@@ -481,6 +503,8 @@ struct synaptics_rmi4_exp_fn {
 
 int synaptics_rmi4_keyboard_bus_init(void);
 void synaptics_rmi4_keyboard_bus_exit(void);
+int synaptics_rmi4_fwu_stay_awake_acquire(struct synaptics_rmi4_data *rmi4_data);
+void synaptics_rmi4_fwu_stay_awake_release(struct synaptics_rmi4_data *rmi4_data);
 void synaptics_rmi4_new_function(struct synaptics_rmi4_data *rmi4_data,
 		struct synaptics_rmi4_exp_fn *exp_fn_module,
 		bool insert);
