@@ -132,6 +132,8 @@ struct tpd_driver_t {
 	char *tpd_device_name;
 	int (*tpd_local_init)(void);
 	void (*suspend)(struct device *h);
+	void (*suspend_post)(struct device *h);
+	void (*resume_early)(struct device *h);
 	void (*resume)(struct device *h);
 	char * (*get_tp_firmware_version)(void);
 	int tpd_have_button;

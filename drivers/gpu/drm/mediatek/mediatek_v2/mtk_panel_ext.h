@@ -587,21 +587,18 @@ int mtk_panel_ext_create(struct device *dev,
 			 struct mtk_panel_params *ext_params,
 			 struct mtk_panel_funcs *ext_funcs,
 			 struct drm_panel *panel);
-typedef int (*panel_tch_unprepared_rst)(struct drm_panel *panel, int on);
-typedef int (*panel_tch_dark_lp_init)(struct drm_panel *panel);
-typedef int (*mtk_dsi_dark_lp_wake_cb)(struct drm_panel *panel,
-				       panel_tch_dark_lp_init init_cb);
+typedef int (*panel_tch_unprepared_rst)(struct drm_panel *panel, int mode);
+
+#define MTK_PANEL_OEM_RST_LOW		0
+#define MTK_PANEL_OEM_RST_RELEASE_FULL	1
+#define MTK_PANEL_OEM_RST_RELEASE_LPWG	2
 
 int mtk_panel_tch_handle_reg(struct drm_panel *panel);
 int mtk_panel_tch_unprepared_rst_reg(struct drm_panel *panel,
 				     panel_tch_unprepared_rst cb);
-int mtk_panel_tch_dark_lp_init_reg(struct drm_panel *panel,
-				   panel_tch_dark_lp_init cb);
-int mtk_panel_tch_dsi_dark_lp_wake_reg(mtk_dsi_dark_lp_wake_cb cb);
 void **mtk_panel_tch_handle_init(void);
 int mtk_panel_tch_rst(struct drm_panel *panel);
-bool mtk_panel_tch_is_gesture_active(void);
-int mtk_panel_tch_set_gesture_active(bool active, bool update_unprepared_rst);
+int mtk_panel_tch_oem_reset(int mode);
 enum mtk_lcm_version mtk_drm_get_lcm_version(void);
 
 #endif

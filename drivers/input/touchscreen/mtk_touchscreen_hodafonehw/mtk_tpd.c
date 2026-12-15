@@ -445,7 +445,7 @@ static void touch_resume_workqueue_callback(struct work_struct *work)
 {
 	TPD_DEBUG("GTP %s\n", __func__);
 	g_tpd_drv->resume(NULL);
-	tpd_suspend_flag = 0;
+	WRITE_ONCE(tpd_suspend_flag, 0);
 }
 
 #if IS_ENABLED(CONFIG_DRM_MEDIATEK)
@@ -458,7 +458,7 @@ int  tpd_disp_notifier_callback(
 	if (event == MTK_DISP_EVENT_BLANK) {
 		TPD_DEBUG("%s IN", __func__);
 		if (*evdata == MTK_DISP_BLANK_UNBLANK) {
-			if (g_tpd_drv && tpd_suspend_flag) {
+			if (g_tpd_drv && READ_ONCE(tpd_suspend_flag)) {
 				err = queue_work(touch_resume_workqueue,
 							&touch_resume_work);
 				if (!err) {
@@ -466,19 +466,27 @@ int  tpd_disp_notifier_callback(
 					return err;
 				}
 			}
+		} else if (*evdata == MTK_DISP_BLANK_POWERDOWN) {
+			if (g_tpd_drv && g_tpd_drv->suspend_post &&
+					READ_ONCE(tpd_suspend_flag)) {
+				g_tpd_drv->suspend_post(NULL);
+			}
 		}
 		TPD_DEBUG("%s OUT", __func__);
 	} else if (event == MTK_DISP_EARLY_EVENT_BLANK) {
 		TPD_DMESG("%s IN", __func__);
 		if (*evdata == MTK_DISP_BLANK_POWERDOWN) {
-			if (g_tpd_drv && !tpd_suspend_flag) {
-				err = cancel_work_sync(&touch_resume_work);
-				if (!err)
-					TPD_DMESG("cancel resume_workqueue failed\n");
+			if (g_tpd_drv) {
+				cancel_work_sync(&touch_resume_work);
 				g_tpd_drv->suspend(NULL);
 			}
+			WRITE_ONCE(tpd_suspend_flag, 1);
+		} else if (*evdata == MTK_DISP_BLANK_UNBLANK) {
+			if (g_tpd_drv && g_tpd_drv->resume_early &&
+					READ_ONCE(tpd_suspend_flag)) {
+				g_tpd_drv->resume_early(NULL);
+			}
 		}
-		tpd_suspend_flag = 1;
 		TPD_DMESG("%s OUT", __func__);
 	}
 	return 0;
@@ -561,6 +569,8 @@ int tpd_driver_add(struct tpd_driver_t *tpd_drv)
 			tpd_driver_list[i].tpd_local_init =
 				tpd_drv->tpd_local_init;
 			tpd_driver_list[i].suspend = tpd_drv->suspend;
+			tpd_driver_list[i].suspend_post = tpd_drv->suspend_post;
+			tpd_driver_list[i].resume_early = tpd_drv->resume_early;
 			tpd_driver_list[i].resume = tpd_drv->resume;
 			tpd_driver_list[i].get_tp_firmware_version = tpd_drv->get_tp_firmware_version;
 			tpd_driver_list[i].tpd_have_button =

@@ -33,6 +33,7 @@
 #include <linux/fb.h>
 #endif
 #include <linux/completion.h>
+#include <linux/notifier.h>
 
 #if (LINUX_VERSION_CODE > KERNEL_VERSION(2, 6, 38))
 #define KERNEL_ABOVE_2_6_38
@@ -124,6 +125,7 @@
 #define F12_GESTURE_DETECTION_LEN	5
 
 #define KEY_BB10_SWIPE_WAKE	297
+#define KEY_BB10_SWIPE_COMMIT	298
 
 #define SYNAPTICS_SWIPE_BUFFER_EVENT_COUNT             (20)
 #define SYNAPTICS_SWIPE_BUFFER_EVENT_SIZE               (4)
@@ -362,8 +364,7 @@ struct synaptics_rmi4_data {
 	 * Lock hierarchy (outermost -> innermost):
 	 * standby_ctrl_mutex -> input_dev->mutex -> rmi4_power_mutex ->
 	 * rmi4_reset_mutex ->
-	 * { rmi4_doze_mutex, rmi4_irq_mutex, rmi4_report_mutex,
-	 *   exp_data.mutex } ->
+	 * { rmi4_irq_mutex, rmi4_report_mutex, exp_data.mutex } ->
 	 * rmi4_io_ctrl_mutex
 	 */
 	struct mutex rmi4_reset_mutex;
@@ -371,7 +372,6 @@ struct synaptics_rmi4_data {
 	struct mutex rmi4_io_ctrl_mutex;
 	struct mutex rmi4_power_mutex;
 	struct mutex rmi4_irq_mutex;
-	struct mutex rmi4_doze_mutex;
 	unsigned char current_page;
 	unsigned char button_0d_enabled;
 	unsigned char full_pm_cycle;
@@ -407,20 +407,27 @@ struct synaptics_rmi4_data {
 	bool while_2d_status[MAX_NUMBER_OF_BUTTONS];
 #endif
 	unsigned short ctrl_28_address;
+	bool f12_ctrl18_valid;
+	unsigned short f12_ctrl18_addr;
 	bool f12_ctrl20_valid;
 	unsigned short f12_ctrl20_addr;
+	bool f12_ctrl27_valid;
+	unsigned short f12_ctrl27_addr;
+	bool f12_data4_valid;
+	unsigned short f12_data4_addr;
+	bool oem_lpwg_pending;
+	bool oem_lpwg_arming;
+	bool oem_lpwg_armed;
+	bool oem_lpwg_exited_early;
+	bool oem_lpwg_woke_by_gesture;
+	bool oem_lpwg_fast_commit_ready;
+	bool shutting_down;
+	struct notifier_block reboot_nb;
+	bool reboot_nb_registered;
 	bool f01_doze_valid;
-	bool f01_doze_tuned;
 	bool f01_has_adj_doze;
-	bool f01_has_adj_doze_holdoff;
-	bool f01_doze_logged;
 	unsigned short f01_doze_interval_addr;
-	unsigned short f01_wakeup_thresh_addr;
-	unsigned short f01_doze_holdoff_addr;
 	unsigned char orig_doze_interval;
-	unsigned char orig_wakeup_threshold;
-	unsigned char orig_doze_holdoff;
-	unsigned char active_doze_interval;
 	struct workqueue_struct *workqueue;
 	int (*reset_device)(struct synaptics_rmi4_data *rmi4_data);
 	int (*irq_enable)(struct synaptics_rmi4_data *rmi4_data, bool enable,
@@ -444,23 +451,26 @@ struct synaptics_rmi4_data {
 	bool lp_gesture_active;
 	bool lp_handoff_hold;
 	bool lp_handoff_had_finger;
+	bool lp_handoff_fast_commit;
+	bool lp_handoff_traj_poisoned;
+	bool lp_handoff_traj_frozen;
 	struct delayed_work lp_handoff_work;
 	bool irq_wake_enabled;
 	bool pwr_reg_disabled;
 	bool pm_suspended;
 	struct completion pm_resume_cmpl;
 
-	bool gesture_finger_down;
-	bool gesture_tracking;
-	bool gesture_invalid;
-	bool gesture_triggered;
 	bool gesture_wake_sent;
-	unsigned char gesture_slot;
-	int gesture_down_x;
-	int gesture_down_y;
-	int gesture_last_x;
-	int gesture_last_y;
-	unsigned long gesture_down_jiffies;
+	unsigned long gesture_wake_jiffies;
+	bool lpwg_traj_valid;
+	int lpwg_traj_start_x;
+	int lpwg_traj_start_y;
+	int lpwg_traj_min_y;
+	int lpwg_traj_last_x;
+	int lpwg_traj_last_y;
+	int lpwg_traj_peak_dy;
+	int lpwg_traj_last_step_dy;
+	unsigned int lpwg_traj_pts;
 };
 
 struct synaptics_dsx_bus_access {
