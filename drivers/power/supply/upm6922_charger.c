@@ -1330,7 +1330,7 @@ static int upm6922_chg_enable_bc12(struct upm6922 *upm, bool en)
 			upm6922_info("CDP free\n", __func__);
 	}
 	ret = upm6922_chg_set_usbsw(upm, en ? USBSW_CHG : USBSW_USB);
-	if (ret)
+	if (ret || !en)
 		return ret;
 	return upm6922_force_dpdm(upm);
 }

@@ -231,6 +231,7 @@ struct upm6722 {
     struct mutex data_lock;
     struct mutex i2c_rw_lock;
     struct mutex irq_complete;
+    struct mutex adc_lock;
 
     bool irq_waiting;
     bool irq_disabled;
@@ -238,6 +239,7 @@ struct upm6722 {
 
     bool usb_present;
     bool charge_enabled;	/* Register bit status */
+    bool adc_en;
 
     int irq_gpio;
     int irq;
@@ -306,6 +308,7 @@ struct upm6722 {
     struct upm6722_platform_data *platform_data;
 
     struct delayed_work monitor_work;
+    struct delayed_work adc_idle_work;
 
     struct dentry *debug_root;
 
@@ -1076,6 +1079,70 @@ static int upm6722_set_adc_scanrate(struct upm6722 *upm, bool oneshot)
                 UPM6722_ADC_RATE_MASK, val);
 }
 
+#define UPM6722_ADC_IDLE_TIMEOUT_MS 10000
+
+static int upm6722_is_hw_chg_en(struct upm6722 *upm, bool *enable)
+{
+    int ret;
+    u8 val = 0;
+
+    ret = upm6722_read_byte(upm, UPM6722_REG_0F, &val);
+    if (!ret)
+        *enable = !!(val & UPM6722_CHG_EN_MASK);
+
+    return ret;
+}
+
+static int upm6722_adc_ensure_enabled_locked(struct upm6722 *upm)
+{
+    int ret;
+
+    if (upm->adc_en && !upm->cfg->adc_rate)
+        return 0;
+
+    ret = upm6722_enable_adc(upm, true);
+    if (ret < 0)
+        return ret;
+
+    upm->adc_en = true;
+    /* Full 15-bit 10-channel scan takes ~240 ms */
+    msleep(260);
+    return 0;
+}
+
+static void upm6722_adc_disable_if_idle_locked(struct upm6722 *upm,
+                                               bool force_hw_sync)
+{
+    bool hw_chg_en = false;
+    u8 reg23 = 0;
+    int ret;
+
+    if (!upm->adc_en) {
+        if (!force_hw_sync)
+            return;
+        ret = upm6722_read_byte(upm, UPM6722_REG_23, &reg23);
+        if (ret < 0 || !(reg23 & UPM6722_ADC_EN_MASK))
+            return;
+    }
+
+    ret = upm6722_is_hw_chg_en(upm, &hw_chg_en);
+    if (ret < 0 || hw_chg_en)
+        return;
+
+    if (!upm6722_enable_adc(upm, false))
+        upm->adc_en = false;
+}
+
+static void upm6722_adc_idle_work(struct work_struct *work)
+{
+    struct upm6722 *upm = container_of(work, struct upm6722,
+                                       adc_idle_work.work);
+
+    mutex_lock(&upm->adc_lock);
+    upm6722_adc_disable_if_idle_locked(upm, false);
+    mutex_unlock(&upm->adc_lock);
+}
+
 #define ADC_REG_BASE UPM6722_REG_25
 static int upm6722_get_adc_data(struct upm6722 *upm, adc_channel_t channel,  int *result)
 {
@@ -1089,35 +1156,51 @@ static int upm6722_get_adc_data(struct upm6722 *upm, adc_channel_t channel,  int
 	struct mtk_charger *info;
 
     if(channel >= UPM_ADC_MAX) {
-		return 0;
+		return -EINVAL;
 	}
 	
 	if (channel == UPM_ADC_IBAT && ibat_use_pmu) {
 		psy = power_supply_get_by_name("mtk-master-charger");
 		if (psy == NULL) {
 			upm_err("get master charger psy fail!\n");
+			ret = -ENODEV;
 			goto out;
 		}
 			
 		info = (struct mtk_charger *)power_supply_get_drvdata(psy);
 		if (info == NULL) {
+			power_supply_put(psy);
 			upm_err("get mtk_charger info fail!\n");
+			ret = -ENODEV;
 			goto out;
 		}
 
 		sval_pmu = get_battery_current(info);
+		power_supply_put(psy);
 		if(sval_pmu < 0)
 			sval_pmu = 10;
+
+		*result = sval_pmu;
+		upm_info("channel:%d, sval_pmu:%d\n", channel, sval_pmu);
+		return 0;
 	}
+
+    mutex_lock(&upm->adc_lock);
+    ret = upm6722_adc_ensure_enabled_locked(upm);
+    if (ret < 0) {
+        goto out_adc;
+    }
+    mod_delayed_work(system_wq, &upm->adc_idle_work,
+                     msecs_to_jiffies(UPM6722_ADC_IDLE_TIMEOUT_MS));
 
     ret = upm6722_read_byte(upm, ADC_REG_BASE + (channel << 1), &val_h);
 	if (ret < 0) {
-        return ret;
+        goto out_adc;
     }
 
     ret = upm6722_read_byte(upm, ADC_REG_BASE + (channel << 1) + 1, &val_l);
     if (ret < 0) {
-        return ret;
+        goto out_adc;
     }
 
     val = (val_h << 8) | val_l;
@@ -1157,16 +1240,12 @@ static int upm6722_get_adc_data(struct upm6722 *upm, adc_channel_t channel,  int
 			break;
 	}
 
-	if (channel == UPM_ADC_IBAT && ibat_use_pmu) {
-		*result = sval_pmu;
-		upm_info("channel:%d, val_h:0x%x, val_l:0x%x, sval_pmu:%d,sval:%d\n",
-		channel, val_h, val_l, sval_pmu,sval);
-	} else {
-		*result = sval;
-		upm_info("channel:%d, val_h:0x%x, val_l:0x%x, sval:%d\n",
+	*result = sval;
+	upm_info("channel:%d, val_h:0x%x, val_l:0x%x, sval:%d\n",
 		channel, val_h, val_l, sval);
-	}
-	
+
+out_adc:
+    mutex_unlock(&upm->adc_lock);
 out:
     return ret;
 }
@@ -1806,7 +1885,6 @@ static int upm6722_init_alarm(struct upm6722 *upm)
 
 static int upm6722_init_adc(struct upm6722 *upm)
 {
-
     upm6722_set_adc_scanrate(upm, upm->cfg->adc_rate);
     upm6722_set_adc_channel_enable(upm, UPM_ADC_IBUS, !upm->cfg->ibus_adc_disable);
     upm6722_set_adc_channel_enable(upm, UPM_ADC_VBUS, !upm->cfg->vbus_adc_disable);
@@ -1819,14 +1897,18 @@ static int upm6722_init_adc(struct upm6722 *upm)
     upm6722_set_adc_channel_enable(upm, UPM_ADC_TSBAT, !upm->cfg->tsbat_adc_disable);
     upm6722_set_adc_channel_enable(upm, UPM_ADC_TDIE, !upm->cfg->tdie_adc_disable);
 
-    upm6722_enable_adc(upm, upm->cfg->adc_enable);
+    /* Keep ADC off while idle; enabled on-demand during active PE5/charging */
+    upm6722_enable_adc(upm, false);
+    upm->adc_en = false;
 
     return 0;
 }
 
 static int upm6722_init_device(struct upm6722 *upm)
 {
+    mutex_lock(&upm->adc_lock);
     upm6722_set_reg_reset(upm);
+    upm->adc_en = false;
     upm6722_enable_wdt(upm, !upm->cfg->wdt_disable);
     upm6722_set_wdt(upm, upm->cfg->wdt_set);
 
@@ -1838,6 +1920,7 @@ static int upm6722_init_device(struct upm6722 *upm)
     upm6722_init_protection(upm);
 	upm6722_init_alarm(upm);
     upm6722_init_adc(upm);
+    mutex_unlock(&upm->adc_lock);
 
     return 0;
 }
@@ -1846,8 +1929,15 @@ static int upm6722_set_present(struct upm6722 *upm, bool present)
 {
     upm->usb_present = present;
 
-    if (present)
+    if (present) {
         upm6722_init_device(upm);
+    } else {
+        mutex_lock(&upm->adc_lock);
+        upm6722_adc_disable_if_idle_locked(upm, true);
+        if (!upm->adc_en)
+            cancel_delayed_work(&upm->adc_idle_work);
+        mutex_unlock(&upm->adc_lock);
+    }
 
     return 0;
 }
@@ -1935,8 +2025,27 @@ static int mtk_upm6722_enable_chg(struct charger_device *chg_dev, bool en)
 {
     struct upm6722 *upm = charger_get_data(chg_dev);
     int ret;
-    upm_info("mtk_upm6722_enable_chg\n");
-    ret = upm6722_enable_charge(upm, en);
+    upm_info("mtk_upm6722_enable_chg en=%d\n", en);
+
+    mutex_lock(&upm->adc_lock);
+    if (en) {
+        ret = upm6722_adc_ensure_enabled_locked(upm);
+        if (ret < 0) {
+            mutex_unlock(&upm->adc_lock);
+            return ret;
+        }
+        ret = upm6722_enable_charge(upm, true);
+        if (ret < 0)
+            upm6722_adc_disable_if_idle_locked(upm, false);
+        else
+            cancel_delayed_work(&upm->adc_idle_work);
+    } else {
+        ret = upm6722_enable_charge(upm, false);
+        upm6722_adc_disable_if_idle_locked(upm, true);
+        if (!upm->adc_en)
+            cancel_delayed_work(&upm->adc_idle_work);
+    }
+    mutex_unlock(&upm->adc_lock);
 
     return ret;
 }
@@ -1991,8 +2100,11 @@ static int mtk_upm6722_get_adc(struct charger_device *chg_dev, enum adc_channel 
 			  int *min, int *max)
 {
     struct upm6722 *upm = charger_get_data(chg_dev);
+    int ret;
     upm_info("mtk_upm6722_get_adc\n");
-    upm6722_get_adc_data(upm, to_upm6722_adc(chan), max);
+    ret = upm6722_get_adc_data(upm, to_upm6722_adc(chan), max);
+    if (ret < 0)
+        return ret;
 
     if(chan != ADC_CHANNEL_TEMP_JC) 
         *max = *max * 1000;
@@ -2291,7 +2403,7 @@ static int upm6722_psy_register(struct upm6722 *upm)
     upm->psy_desc.set_property = upm6722_charger_set_property;
     upm->psy_desc.property_is_writeable = upm6722_charger_is_writeable;
 
-    upm->fc2_psy = devm_power_supply_register(upm->dev, 
+    upm->fc2_psy = power_supply_register(upm->dev, 
             &upm->psy_desc, &upm->psy_cfg);
     if (IS_ERR(upm->fc2_psy)) {
         upm_err("failed to register fc2_psy\n");
@@ -2388,21 +2500,20 @@ static irqreturn_t upm6722_charger_interrupt(int irq, void *dev_id)
     upm_info("INT OCCURED\n");
 
     mutex_lock(&upm->irq_complete);
-    upm->irq_waiting = true;
+    WRITE_ONCE(upm->irq_waiting, true);
     if (!upm->resume_completed) {
         dev_dbg(upm->dev, "IRQ triggered before device-resume\n");
         if (!upm->irq_disabled) {
             disable_irq_nosync(irq);
             upm->irq_disabled = true;
         }
-		upm->irq_waiting = false;
         mutex_unlock(&upm->irq_complete);
         return IRQ_HANDLED;
     }
 
     upm6722_check_alarm_fault_status(upm);
 
-	upm->irq_waiting = false;
+    WRITE_ONCE(upm->irq_waiting, false);
     mutex_unlock(&upm->irq_complete);
     power_supply_changed(upm->fc2_psy);
 
@@ -2428,13 +2539,17 @@ static int upm6722_irq_register(struct upm6722 *upm)
     ret = gpio_request_one(upm->irq_gpio, GPIOF_DIR_IN, "upm6722_irq");
     if (ret) {
         upm_err("fail to request upm6722 irq\n");
-        return EINVAL;
+        upm->irq_gpio = -EINVAL;
+        return -EINVAL;
     }
 
     upm->irq =gpio_to_irq(upm->irq_gpio);
     if (upm->irq < 0) {
         upm_err("fail to gpio to irq\n");
-        return EINVAL;
+        gpio_free(upm->irq_gpio);
+        upm->irq_gpio = -EINVAL;
+        upm->irq = 0;
+        return -EINVAL;
     }
 
     if (upm->mode == UPM6722_ROLE_STANDALONE) {
@@ -2452,6 +2567,9 @@ static int upm6722_irq_register(struct upm6722 *upm)
     }
     if (ret < 0) {
         upm_err("request irq for irq=%d failed, ret=%d\n", upm->irq, ret);
+        gpio_free(upm->irq_gpio);
+        upm->irq_gpio = -EINVAL;
+        upm->irq = 0;
         return ret;
     }
     enable_irq_wake(upm->irq);
@@ -2624,9 +2742,13 @@ static int upm6722_charger_probe(struct i2c_client *client,
     mutex_init(&upm->i2c_rw_lock);
     mutex_init(&upm->data_lock);
     mutex_init(&upm->irq_complete);
+    mutex_init(&upm->adc_lock);
 
+    upm->irq_gpio = -EINVAL;
     upm->resume_completed = true;
     upm->irq_waiting = false;
+    INIT_DELAYED_WORK(&upm->monitor_work, upm6722_monitor_work);
+    INIT_DELAYED_WORK(&upm->adc_idle_work, upm6722_adc_idle_work);
 
     ret = upm6722_detect_device(upm);
     if (ret) {
@@ -2662,17 +2784,16 @@ static int upm6722_charger_probe(struct i2c_client *client,
 
     ret = upm6722_psy_register(upm);
     if (ret)
-        goto err_2;
+        goto err_1;
 
     ret = upm6722_irq_register(upm);
     if (ret)
-        goto err_2;
+        goto err_irq;
 
     device_init_wakeup(upm->dev, 1);
 
     determine_initial_status(upm);
 
-	INIT_DELAYED_WORK(&upm->monitor_work, upm6722_monitor_work);
 	//schedule_delayed_work(&upm->monitor_work, msecs_to_jiffies(3*1000));
 
 #ifdef CONFIG_MTK_CLASS
@@ -2695,7 +2816,7 @@ static int upm6722_charger_probe(struct i2c_client *client,
 	if (IS_ERR(upm->otg_rdev)) {
 		ret = PTR_ERR(upm->otg_rdev);
 		upm_err("upm6722 otg_rdev error\n");
-		goto err_register_mtk_charger;
+		goto err_otg_rdev;
 	}
 
     upm_info("upm6722 probe successfully, Part Num:%d\n!",
@@ -2703,13 +2824,28 @@ static int upm6722_charger_probe(struct i2c_client *client,
 
     return 0;
 
+err_otg_rdev:
+#ifdef CONFIG_MTK_CLASS
+    if (!IS_ERR_OR_NULL(upm->chg_dev))
+        charger_device_unregister(upm->chg_dev);
+#endif
 err_register_mtk_charger:
-err_2:
+    device_init_wakeup(upm->dev, 0);
+    if (upm->irq > 0) {
+        disable_irq_wake(upm->irq);
+        devm_free_irq(&client->dev, upm->irq, upm);
+    }
+    if (gpio_is_valid(upm->irq_gpio))
+        gpio_free(upm->irq_gpio);
+err_irq:
     power_supply_unregister(upm->fc2_psy);
 err_1:
+    cancel_delayed_work_sync(&upm->adc_idle_work);
+    cancel_delayed_work_sync(&upm->monitor_work);
     mutex_destroy(&upm->i2c_rw_lock);
     mutex_destroy(&upm->data_lock);
     mutex_destroy(&upm->irq_complete);
+    mutex_destroy(&upm->adc_lock);
     upm_info("upm6722 probe fail\n");
     devm_kfree(&client->dev, upm);
     return ret;
@@ -2724,11 +2860,19 @@ static int upm6722_suspend(struct device *dev)
 {
     struct i2c_client *client = to_i2c_client(dev);
     struct upm6722 *upm = i2c_get_clientdata(client);
+    bool adc_en;
+
+    cancel_delayed_work_sync(&upm->adc_idle_work);
+
+    mutex_lock(&upm->adc_lock);
+    upm6722_adc_disable_if_idle_locked(upm, true);
+    adc_en = upm->adc_en;
+    mutex_unlock(&upm->adc_lock);
 
     mutex_lock(&upm->irq_complete);
     upm->resume_completed = false;
     mutex_unlock(&upm->irq_complete);
-    upm_info("Suspend successfully!");
+    upm_info("Suspend successfully! (adc_en=%d)\n", adc_en);
 
     return 0;
 }
@@ -2738,7 +2882,7 @@ static int upm6722_suspend_noirq(struct device *dev)
     struct i2c_client *client = to_i2c_client(dev);
     struct upm6722 *upm = i2c_get_clientdata(client);
 
-    if (upm->irq_waiting) {
+    if (READ_ONCE(upm->irq_waiting)) {
         pr_err_ratelimited("Aborting suspend, an interrupt was detected while suspending\n");
         return -EBUSY;
     }
@@ -2749,19 +2893,23 @@ static int upm6722_resume(struct device *dev)
 {
     struct i2c_client *client = to_i2c_client(dev);
     struct upm6722 *upm = i2c_get_clientdata(client);
+    bool pending_irq = false;
 
     mutex_lock(&upm->irq_complete);
     upm->resume_completed = true;
-    if (upm->irq_waiting) {
-        upm->irq_disabled = false;
-        enable_irq(client->irq);
-        mutex_unlock(&upm->irq_complete);
-        upm6722_charger_interrupt(client->irq, upm);
-    } else {
-        mutex_unlock(&upm->irq_complete);
+    if (READ_ONCE(upm->irq_waiting)) {
+        upm6722_check_alarm_fault_status(upm);
+        WRITE_ONCE(upm->irq_waiting, false);
+        if (upm->irq_disabled) {
+            enable_irq(upm->irq);
+            upm->irq_disabled = false;
+        }
+        pending_irq = true;
     }
+    mutex_unlock(&upm->irq_complete);
 
-    power_supply_changed(upm->fc2_psy);
+    if (pending_irq)
+        power_supply_changed(upm->fc2_psy);
     upm_info("Resume successfully!");
 
     return 0;
@@ -2777,10 +2925,24 @@ static int upm6722_charger_remove(struct i2c_client *client)
 {
     struct upm6722 *upm = i2c_get_clientdata(client);
 
-    upm6722_enable_adc(upm, false);
+    device_init_wakeup(upm->dev, 0);
+    if (upm->irq > 0) {
+        disable_irq_wake(upm->irq);
+        devm_free_irq(&client->dev, upm->irq, upm);
+    }
+    if (gpio_is_valid(upm->irq_gpio))
+        gpio_free(upm->irq_gpio);
+#ifdef CONFIG_MTK_CLASS
+    if (!IS_ERR_OR_NULL(upm->chg_dev))
+        charger_device_unregister(upm->chg_dev);
+#endif
     power_supply_unregister(upm->fc2_psy);
+    cancel_delayed_work_sync(&upm->adc_idle_work);
+    cancel_delayed_work_sync(&upm->monitor_work);
+    upm6722_enable_adc(upm, false);
     mutex_destroy(&upm->data_lock);
     mutex_destroy(&upm->irq_complete);
+    mutex_destroy(&upm->adc_lock);
 
     return 0;
 }
@@ -2789,8 +2951,13 @@ static void upm6722_charger_shutdown(struct i2c_client *client)
 {
     struct upm6722 *upm = i2c_get_clientdata(client);
 
+    if (upm->irq > 0)
+        disable_irq(upm->irq);
+    cancel_delayed_work_sync(&upm->adc_idle_work);
+    mutex_lock(&upm->adc_lock);
     upm6722_enable_adc(upm, false);
-    mutex_destroy(&upm->i2c_rw_lock);
+    upm->adc_en = false;
+    mutex_unlock(&upm->adc_lock);
 }
 
 static struct i2c_driver upm6722_charger_driver = {
