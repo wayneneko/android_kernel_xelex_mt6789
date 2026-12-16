@@ -560,11 +560,23 @@
 		reg = <0x08>;
 		interrupt-parent = <&pio>;
 		interrupts = <1 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&st21nfc_clkreq_default>;
 		reset-gpios = <&pio 150 0x00>;
 		irq-gpios = <&pio 1 0x0>;
 		clkreq-gpios = <&pio 68 0x00>;
 		status = "ok";
 	};	
+};
+
+&pio {
+	st21nfc_clkreq_default: st21nfc_clkreq_default {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO68__FUNC_GPIO68>;
+			input-enable;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
+		};
+	};
 };
 
 &i2c5 {
