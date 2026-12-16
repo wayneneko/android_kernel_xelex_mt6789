@@ -68,6 +68,10 @@ ctp {
 #include <linux/regulator/consumer.h>
 #if IS_ENABLED(CONFIG_DRM_MEDIATEK_V2)
 #include "mtk_panel_ext.h"
+#else
+#define MTK_PANEL_OEM_RST_LOW		0
+#define MTK_PANEL_OEM_RST_RELEASE_FULL	1
+#define MTK_PANEL_OEM_RST_RELEASE_LPWG	2
 #endif
 
 static struct synaptics_rmi4_data *g_rmi4_data;
@@ -268,6 +272,9 @@ static int synaptics_rmi4_exit_oem_lpwg_locked(
 		int *polls_out,
 		unsigned int max_polls,
 		bool wait_pre_0x11_delay);
+static int synaptics_rmi4_hard_clear_lpwg_locked(
+		struct synaptics_rmi4_data *rmi4_data,
+		bool release_full);
 static int synaptics_rmi4_suspend_post(struct device *dev);
 static int synaptics_rmi4_resume_early(struct device *dev);
 #endif
@@ -1228,7 +1235,6 @@ static int synaptics_rmi4_apply_gesture_state(
 	bool effective;
 	bool was_armed;
 	bool was_pending;
-	bool was_exited_early;
 #endif
 
 	if (!rmi4_data || !rmi4_data->input_dev || !rmi4_data->hw_if ||
@@ -1270,49 +1276,84 @@ static int synaptics_rmi4_apply_gesture_state(
 			}
 		}
 	} else if (is_suspended && !effective) {
-		was_pending = rmi4_data->oem_lpwg_pending;
-		was_armed = rmi4_data->oem_lpwg_armed ||
-				rmi4_data->lp_gesture_active;
-		was_exited_early = rmi4_data->oem_lpwg_exited_early;
+		int rst_ret = 0;
 
-		if (!was_armed && !was_pending && !was_exited_early)
+		was_pending = rmi4_data->oem_lpwg_pending;
+		was_armed = READ_ONCE(rmi4_data->oem_lpwg_armed);
+
+		if (!was_armed && !was_pending)
 			goto out_unlock;
 
 		cancel_delayed_work(&rmi4_data->lp_handoff_work);
 		rmi4_data->oem_lpwg_pending = false;
 
-		mutex_lock(&rmi4_data->rmi4_irq_mutex);
-		if (rmi4_data->irq_wake_enabled) {
-			disable_irq_wake(rmi4_data->irq);
-			rmi4_data->irq_wake_enabled = false;
-		}
-		mutex_unlock(&rmi4_data->rmi4_irq_mutex);
-
-		synaptics_rmi4_irq_enable(rmi4_data, false, false);
-		cancel_work_sync(&rmi4_data->irq_work);
-
-		mutex_lock(&rmi4_data->rmi4_report_mutex);
-		synaptics_rmi4_reset_lpwg_state_locked(rmi4_data);
-		WRITE_ONCE(rmi4_data->oem_lpwg_armed, false);
-		WRITE_ONCE(rmi4_data->lp_gesture_active, false);
-		rmi4_data->oem_lpwg_exited_early = false;
-		mutex_unlock(&rmi4_data->rmi4_report_mutex);
-
 		if (was_armed) {
-			if (synaptics_rmi4_wait_pm_resume(rmi4_data, 1500) == 0) {
-				synaptics_rmi4_exit_oem_lpwg_locked(rmi4_data,
-						NULL, NULL, NULL, 40, false);
-				synaptics_rmi4_sensor_sleep(rmi4_data);
+			int pm_ret;
+			int exit_ret = -EBUSY;
+
+			mutex_lock(&rmi4_data->rmi4_irq_mutex);
+			if (rmi4_data->irq_wake_enabled) {
+				disable_irq_wake(rmi4_data->irq);
+				rmi4_data->irq_wake_enabled = false;
 			}
-		}
-		synaptics_rmi4_panel_oem_reset(MTK_PANEL_OEM_RST_LOW);
-		if (rmi4_data->pwr_reg && !rmi4_data->pwr_reg_disabled) {
+			mutex_unlock(&rmi4_data->rmi4_irq_mutex);
+
+			synaptics_rmi4_irq_enable(rmi4_data, false, false);
+			cancel_work_sync(&rmi4_data->irq_work);
+
+			/*
+			 * Keep oem_lpwg_armed true until hardware disarm and
+			 * panel reset finish so resume_early() serializes on
+			 * input_dev->mutex instead of entering lcm_prepare().
+			 */
+			pm_ret = synaptics_rmi4_wait_pm_resume(rmi4_data, 1500);
+			if (pm_ret == 0) {
+				exit_ret = synaptics_rmi4_exit_oem_lpwg_locked(
+						rmi4_data, NULL, NULL, NULL,
+						125, true);
+				if (exit_ret == 0) {
+					if (rmi4_data->f01_doze_valid &&
+							rmi4_data->f01_has_adj_doze) {
+						synaptics_rmi4_reg_write(
+								rmi4_data,
+								rmi4_data->f01_doze_interval_addr,
+								&rmi4_data->orig_doze_interval,
+								sizeof(rmi4_data->orig_doze_interval));
+					}
+					synaptics_rmi4_sensor_sleep(rmi4_data);
+					msleep(15);
+				}
+			}
+			if (pm_ret < 0 || exit_ret < 0) {
+				dev_warn(rmi4_data->pdev->dev.parent,
+						"%s: BB10 OEM LPWG exit failed (pm=%d exit=%d), hard-clearing TDDI\n",
+						__func__, pm_ret, exit_ret);
+				rst_ret = synaptics_rmi4_hard_clear_lpwg_locked(
+						rmi4_data, false);
+			} else {
+				rst_ret = synaptics_rmi4_panel_oem_reset(
+						MTK_PANEL_OEM_RST_LOW);
+			}
+
+			if (rst_ret == 0 && rmi4_data->pwr_reg &&
+					!rmi4_data->pwr_reg_disabled) {
+				regulator_disable(rmi4_data->pwr_reg);
+				rmi4_data->pwr_reg_disabled = true;
+			}
+
+			mutex_lock(&rmi4_data->rmi4_report_mutex);
+			synaptics_rmi4_reset_lpwg_state_locked(rmi4_data);
+			WRITE_ONCE(rmi4_data->lp_gesture_active, false);
+			rmi4_data->oem_lpwg_exited_early = false;
+			smp_store_release(&rmi4_data->oem_lpwg_armed, false);
+			mutex_unlock(&rmi4_data->rmi4_report_mutex);
+		} else if (rmi4_data->pwr_reg && !rmi4_data->pwr_reg_disabled) {
 			regulator_disable(rmi4_data->pwr_reg);
 			rmi4_data->pwr_reg_disabled = true;
 		}
 		dev_info(rmi4_data->pdev->dev.parent,
-				"%s: BB10 OEM LPWG disarmed into deep sleep (was_armed=%d)\n",
-				__func__, was_armed ? 1 : 0);
+				"%s: BB10 OEM LPWG disarmed into deep sleep (was_armed=%d rst=%d)\n",
+				__func__, was_armed ? 1 : 0, rst_ret);
 	}
 out_unlock:
 #endif
@@ -4894,6 +4935,76 @@ err_rollback_reg:
 	return ret;
 }
 
+static void synaptics_rmi4_invalidate_page(
+		struct synaptics_rmi4_data *rmi4_data)
+{
+	mutex_lock(&rmi4_data->rmi4_io_ctrl_mutex);
+	rmi4_data->current_page = MASK_8BIT;
+	mutex_unlock(&rmi4_data->rmi4_io_ctrl_mutex);
+}
+
+static int synaptics_rmi4_hard_clear_lpwg_locked(
+		struct synaptics_rmi4_data *rmi4_data,
+		bool release_full)
+{
+	const struct synaptics_dsx_board_data *bdata =
+			rmi4_data->hw_if->board_data;
+	int ret;
+
+	/*
+	 * Assert both DDIC (GPIO 85) and touch MCU (GPIO 152) resets together
+	 * for 15 ms so any lingering S3320T hardware LPWG state is cleared
+	 * before releasing GPIO 152 (never leave GPIO 152 held low).
+	 * Abort immediately if the panel is busy/prepared (-EBUSY).
+	 */
+	ret = synaptics_rmi4_panel_oem_reset(MTK_PANEL_OEM_RST_LOW);
+	if (ret < 0) {
+		dev_warn(rmi4_data->pdev->dev.parent,
+				"%s: panel reset low rejected (%d), skipping GPIO 152 pulse\n",
+				__func__, ret);
+		return ret;
+	}
+	if (bdata->reset_gpio >= 0)
+		gpio_set_value(bdata->reset_gpio, bdata->reset_on_state);
+	msleep(15);
+	if (bdata->reset_gpio >= 0)
+		gpio_set_value(bdata->reset_gpio, !bdata->reset_on_state);
+	synaptics_rmi4_invalidate_page(rmi4_data);
+	if (release_full)
+		ret = synaptics_rmi4_panel_oem_reset(
+				MTK_PANEL_OEM_RST_RELEASE_FULL);
+	else
+		msleep(15);
+	return ret;
+}
+
+static int synaptics_rmi4_write_exit_lpwg_regs(
+		struct synaptics_rmi4_data *rmi4_data)
+{
+	unsigned char ctrl20[3];
+	unsigned char f01_ctrl0 = BB10_LPWG_F01_CTRL0_ACTIVE;
+	int ret;
+
+	synaptics_rmi4_invalidate_page(rmi4_data);
+	if (rmi4_data->f12_ctrl20_valid) {
+		ret = synaptics_rmi4_reg_read(rmi4_data,
+				rmi4_data->f12_ctrl20_addr,
+				ctrl20, sizeof(ctrl20));
+		if (ret < 0)
+			return ret;
+		ctrl20[2] &= ~0x03;
+		ret = synaptics_rmi4_reg_write(rmi4_data,
+				rmi4_data->f12_ctrl20_addr,
+				ctrl20, sizeof(ctrl20));
+		if (ret < 0)
+			return ret;
+	}
+
+	ret = synaptics_rmi4_reg_write(rmi4_data,
+			rmi4_data->f01_ctrl_base_addr, &f01_ctrl0, 1);
+	return (ret < 0) ? ret : 0;
+}
+
 static int synaptics_rmi4_exit_oem_lpwg_locked(
 		struct synaptics_rmi4_data *rmi4_data,
 		unsigned char *p4_56_init_out,
@@ -4902,56 +5013,87 @@ static int synaptics_rmi4_exit_oem_lpwg_locked(
 		unsigned int max_polls,
 		bool wait_pre_0x11_delay)
 {
-	unsigned char ctrl20[3] = { 1, 1, 0 };
-	unsigned char f01_ctrl0 = BB10_LPWG_F01_CTRL0_ACTIVE;
 	unsigned char p4_56_init = 0xff, p4_56 = 0xff;
 	unsigned char dummy = 0;
+	unsigned long deadline = jiffies + msecs_to_jiffies(1000);
 	unsigned int polls;
+	bool exit_regs_written;
+	bool exited = false;
 	int i2c_errs = 0;
+	int total_i2c_errs = 0;
 	int rd_ret;
 
-	rmi4_data->current_page = MASK_8BIT;
-	synaptics_rmi4_reg_read(rmi4_data, 0x0456, &p4_56_init, 1);
-
-	if (rmi4_data->f12_ctrl20_valid) {
-		synaptics_rmi4_reg_read(rmi4_data, rmi4_data->f12_ctrl20_addr,
-				ctrl20, sizeof(ctrl20));
-		ctrl20[2] &= ~0x03;
-		synaptics_rmi4_reg_write(rmi4_data, rmi4_data->f12_ctrl20_addr,
-				ctrl20, sizeof(ctrl20));
+	synaptics_rmi4_invalidate_page(rmi4_data);
+	if (synaptics_rmi4_reg_read(rmi4_data, 0x0456, &p4_56_init, 1) < 0) {
+		p4_56_init = 0xff;
+		total_i2c_errs++;
 	}
 
-	synaptics_rmi4_reg_write(rmi4_data, rmi4_data->f01_ctrl_base_addr,
-			&f01_ctrl0, 1);
+	exit_regs_written = (synaptics_rmi4_write_exit_lpwg_regs(rmi4_data) == 0);
+	if (!exit_regs_written) {
+		total_i2c_errs++;
+		if (!time_after(jiffies, deadline) && total_i2c_errs < 4) {
+			msleep(10);
+			exit_regs_written =
+					(synaptics_rmi4_write_exit_lpwg_regs(
+							rmi4_data) == 0);
+			if (!exit_regs_written)
+				total_i2c_errs++;
+		}
+	}
 
 	for (polls = 0; polls < max_polls; polls++) {
+		if (time_after(jiffies, deadline) || total_i2c_errs >= 4)
+			break;
+
+		if (!exit_regs_written) {
+			exit_regs_written =
+					(synaptics_rmi4_write_exit_lpwg_regs(
+							rmi4_data) == 0);
+			if (!exit_regs_written) {
+				total_i2c_errs++;
+				msleep(8);
+				continue;
+			}
+			i2c_errs = 0;
+		}
+
 		p4_56 = 0xff;
 		rd_ret = synaptics_rmi4_reg_read(rmi4_data, 0x0456, &p4_56, 1);
 		if (rd_ret >= 0) {
 			i2c_errs = 0;
-			if (p4_56 == 0x00)
+			if (p4_56 == 0x00) {
+				exited = true;
 				break;
-		} else if (++i2c_errs >= 2) {
-			break;
+			}
+		} else {
+			synaptics_rmi4_invalidate_page(rmi4_data);
+			i2c_errs++;
+			total_i2c_errs++;
+			if (i2c_errs >= 2 && total_i2c_errs < 4)
+				exit_regs_written = false;
+			if (total_i2c_errs >= 4)
+				break;
 		}
 		msleep(8);
 	}
 
-	/* Switch back to Page 0 */
-	synaptics_rmi4_reg_read(rmi4_data, rmi4_data->f01_data_base_addr,
-			&dummy, 1);
+	/* Switch back to Page 0 when chip responded cleanly */
+	if (exited)
+		synaptics_rmi4_reg_read(rmi4_data, rmi4_data->f01_data_base_addr,
+				&dummy, 1);
 
-	if (wait_pre_0x11_delay && p4_56 == 0x00)
+	if (wait_pre_0x11_delay && exited)
 		msleep(36);
 
 	if (p4_56_init_out)
 		*p4_56_init_out = p4_56_init;
 	if (p4_56_final_out)
-		*p4_56_final_out = p4_56;
+		*p4_56_final_out = exited ? 0x00 : p4_56;
 	if (polls_out)
 		*polls_out = (int)polls;
 
-	return (p4_56 == 0x00) ? 0 : -ETIMEDOUT;
+	return exited ? 0 : -ETIMEDOUT;
 }
 
 static int synaptics_rmi4_suspend(struct device *dev)
@@ -5082,7 +5224,7 @@ static int synaptics_rmi4_resume_early(struct device *dev)
 	int exit_ret;
 
 	if (bdata->touchpad || (!smp_load_acquire(&rmi4_data->oem_lpwg_arming) &&
-			!READ_ONCE(rmi4_data->oem_lpwg_armed)))
+			!smp_load_acquire(&rmi4_data->oem_lpwg_armed)))
 		return 0;
 
 	mutex_lock(&rmi4_data->input_dev->mutex);
@@ -5094,9 +5236,13 @@ static int synaptics_rmi4_resume_early(struct device *dev)
 	if (synaptics_rmi4_wait_pm_resume(rmi4_data, 1500) < 0) {
 		synaptics_rmi4_irq_enable(rmi4_data, false, false);
 		cancel_work_sync(&rmi4_data->irq_work);
-		synaptics_rmi4_panel_oem_reset(MTK_PANEL_OEM_RST_RELEASE_FULL);
+		dev_warn(dev,
+				"BB10 OEM LPWG PM resume timed out, hard-clearing TDDI for full reset\n");
+		synaptics_rmi4_hard_clear_lpwg_locked(rmi4_data, true);
 		mutex_lock(&rmi4_data->rmi4_report_mutex);
+		synaptics_rmi4_reset_lpwg_state_locked(rmi4_data);
 		WRITE_ONCE(rmi4_data->oem_lpwg_armed, false);
+		WRITE_ONCE(rmi4_data->lp_gesture_active, false);
 		rmi4_data->oem_lpwg_exited_early = false;
 		mutex_unlock(&rmi4_data->rmi4_report_mutex);
 		mutex_unlock(&rmi4_data->input_dev->mutex);
@@ -5112,21 +5258,31 @@ static int synaptics_rmi4_resume_early(struct device *dev)
 
 	if (exit_ret < 0) {
 		dev_warn(dev,
-				"BB10 OEM LPWG exit timed out (p4_56=0x%02x), forcing full panel reset\n",
-				p4_56);
-		synaptics_rmi4_panel_oem_reset(MTK_PANEL_OEM_RST_RELEASE_FULL);
+				"BB10 OEM LPWG exit timed out (p4_56: 0x%02x->0x%02x in %u ms, polls=%d), hard-clearing TDDI for full reset\n",
+				p4_56_init, p4_56,
+				jiffies_to_msecs(jiffies - start_jiffies),
+				polls);
+		synaptics_rmi4_hard_clear_lpwg_locked(rmi4_data, true);
 	}
 
 	mutex_lock(&rmi4_data->rmi4_report_mutex);
 	WRITE_ONCE(rmi4_data->oem_lpwg_armed, false);
-	rmi4_data->oem_lpwg_exited_early = (exit_ret == 0);
+	if (exit_ret < 0) {
+		synaptics_rmi4_reset_lpwg_state_locked(rmi4_data);
+		WRITE_ONCE(rmi4_data->lp_gesture_active, false);
+		rmi4_data->oem_lpwg_exited_early = false;
+	} else {
+		rmi4_data->oem_lpwg_exited_early = true;
+	}
 	mutex_unlock(&rmi4_data->rmi4_report_mutex);
 
-	dev_info(dev,
-			"BB10 OEM LPWG exit before 0x11 (p4_56: 0x%02x->0x%02x in %u ms, polls=%d)\n",
-			p4_56_init, p4_56,
-			jiffies_to_msecs(jiffies - start_jiffies),
-			polls);
+	if (exit_ret == 0) {
+		dev_info(dev,
+				"BB10 OEM LPWG exit before 0x11 (p4_56: 0x%02x->0x%02x in %u ms, polls=%d)\n",
+				p4_56_init, p4_56,
+				jiffies_to_msecs(jiffies - start_jiffies),
+				polls);
+	}
 
 	mutex_unlock(&rmi4_data->input_dev->mutex);
 	return 0;
@@ -5336,11 +5492,14 @@ static void synaptics_rmi4_prepare_shutdown(
 	was_pending = rmi4_data->oem_lpwg_pending;
 	rmi4_data->oem_lpwg_pending = false;
 	was_suspended = rmi4_data->suspend;
-	was_armed = READ_ONCE(rmi4_data->oem_lpwg_armed) ||
-			READ_ONCE(rmi4_data->lp_gesture_active);
+	was_armed = READ_ONCE(rmi4_data->oem_lpwg_armed);
 	was_exited_early = rmi4_data->oem_lpwg_exited_early;
 
 	if (was_armed) {
+		int pm_ret;
+		int exit_ret = -EBUSY;
+		int rst_ret;
+
 		mutex_lock(&rmi4_data->rmi4_irq_mutex);
 		if (rmi4_data->irq_wake_enabled) {
 			disable_irq_wake(rmi4_data->irq);
@@ -5351,30 +5510,65 @@ static void synaptics_rmi4_prepare_shutdown(
 		synaptics_rmi4_irq_enable(rmi4_data, false, false);
 		cancel_work_sync(&rmi4_data->irq_work);
 
-		if (synaptics_rmi4_wait_pm_resume(rmi4_data, 1000) == 0) {
-			synaptics_rmi4_exit_oem_lpwg_locked(rmi4_data,
-					&p4_56_init, &p4_56, &polls, 40, false);
-			synaptics_rmi4_sensor_sleep(rmi4_data);
+		/*
+		 * Keep oem_lpwg_armed true until hardware disarm and dual
+		 * reset complete so resume_early() cannot race lcm_prepare().
+		 */
+		pm_ret = synaptics_rmi4_wait_pm_resume(rmi4_data, 1500);
+		if (pm_ret == 0) {
+			exit_ret = synaptics_rmi4_exit_oem_lpwg_locked(rmi4_data,
+					&p4_56_init, &p4_56, &polls, 125, true);
+			if (exit_ret == 0) {
+				if (rmi4_data->f01_doze_valid &&
+						rmi4_data->f01_has_adj_doze) {
+					synaptics_rmi4_reg_write(rmi4_data,
+							rmi4_data->f01_doze_interval_addr,
+							&rmi4_data->orig_doze_interval,
+							sizeof(rmi4_data->orig_doze_interval));
+				}
+				synaptics_rmi4_sensor_sleep(rmi4_data);
+				msleep(15);
+			}
+		}
+
+		rst_ret = synaptics_rmi4_hard_clear_lpwg_locked(rmi4_data,
+				false);
+
+		if (rst_ret == 0 && rmi4_data->pwr_reg &&
+				!rmi4_data->pwr_reg_disabled) {
+			regulator_disable(rmi4_data->pwr_reg);
+			rmi4_data->pwr_reg_disabled = true;
 		}
 
 		mutex_lock(&rmi4_data->rmi4_report_mutex);
 		synaptics_rmi4_reset_lpwg_state_locked(rmi4_data);
-		WRITE_ONCE(rmi4_data->oem_lpwg_armed, false);
+		WRITE_ONCE(rmi4_data->lp_gesture_active, false);
+		rmi4_data->oem_lpwg_exited_early = false;
+		smp_store_release(&rmi4_data->oem_lpwg_armed, false);
+		mutex_unlock(&rmi4_data->rmi4_report_mutex);
+
+		dev_info(rmi4_data->pdev->dev.parent,
+				"BB10 OEM LPWG disarmed for %s (pm=%d exit=%d rst=%d p4_56: 0x%02x->0x%02x polls=%d)\n",
+				reason, pm_ret, exit_ret, rst_ret,
+				p4_56_init, p4_56, polls);
+	} else if (was_suspended && was_exited_early) {
+		int rst_ret;
+
+		rst_ret = synaptics_rmi4_hard_clear_lpwg_locked(rmi4_data,
+				false);
+
+		mutex_lock(&rmi4_data->rmi4_report_mutex);
+		synaptics_rmi4_reset_lpwg_state_locked(rmi4_data);
 		WRITE_ONCE(rmi4_data->lp_gesture_active, false);
 		rmi4_data->oem_lpwg_exited_early = false;
 		mutex_unlock(&rmi4_data->rmi4_report_mutex);
 
-		synaptics_rmi4_panel_oem_reset(MTK_PANEL_OEM_RST_LOW);
-
-		dev_info(rmi4_data->pdev->dev.parent,
-				"BB10 OEM LPWG disarmed for %s (p4_56: 0x%02x->0x%02x polls=%d)\n",
-				reason, p4_56_init, p4_56, polls);
-	} else if (was_suspended && was_exited_early) {
-		rmi4_data->oem_lpwg_exited_early = false;
-		synaptics_rmi4_panel_oem_reset(MTK_PANEL_OEM_RST_LOW);
-	}
-
-	if (was_suspended && (was_armed || was_pending || was_exited_early) &&
+		if (rst_ret == 0 && rmi4_data->pwr_reg &&
+				!rmi4_data->pwr_reg_disabled) {
+			regulator_disable(rmi4_data->pwr_reg);
+			rmi4_data->pwr_reg_disabled = true;
+		}
+	} else if (was_suspended && was_pending &&
 			rmi4_data->pwr_reg && !rmi4_data->pwr_reg_disabled) {
 		regulator_disable(rmi4_data->pwr_reg);
 		rmi4_data->pwr_reg_disabled = true;
