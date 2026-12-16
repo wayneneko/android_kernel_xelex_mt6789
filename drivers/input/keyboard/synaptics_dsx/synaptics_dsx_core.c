@@ -3355,6 +3355,7 @@ err_set_input_dev:
 	synaptics_rmi4_gpio_setup(bdata->irq_gpio, false, 0, 0);
 
 	if (bdata->reset_gpio >= 0) {
+		gpio_set_value(bdata->reset_gpio, bdata->reset_on_state);
 		synaptics_rmi4_gpio_setup(bdata->reset_gpio, false, 0, 0);
 	}
 
@@ -3438,8 +3439,10 @@ static int synaptics_rmi4_remove(struct platform_device *pdev)
 
 	synaptics_rmi4_gpio_setup(bdata->irq_gpio, false, 0, 0);
 
-	if (bdata->reset_gpio >= 0)
+	if (bdata->reset_gpio >= 0) {
+		gpio_set_value(bdata->reset_gpio, bdata->reset_on_state);
 		synaptics_rmi4_gpio_setup(bdata->reset_gpio, false, 0, 0);
+	}
 
 	if (bdata->power_gpio >= 0) {
 		gpio_set_value(bdata->power_gpio, !bdata->power_on_state);
@@ -3648,9 +3651,13 @@ static int synaptics_rmi4_suspend_device(struct synaptics_rmi4_data *rmi4_data)
 	mutex_unlock(&rmi4_data->exp_data.mutex);
 
 	if (rmi4_data->pwr_reg) {
+		if (bdata->reset_gpio >= 0)
+			gpio_set_value(bdata->reset_gpio, bdata->reset_on_state);
 		regulator_disable(rmi4_data->pwr_reg);
 		rmi4_data->sensor_sleep = true;
 	} else if (bdata->power_gpio >= 0) {
+		if (bdata->reset_gpio >= 0)
+			gpio_set_value(bdata->reset_gpio, bdata->reset_on_state);
 		gpio_set_value(bdata->power_gpio, !bdata->power_on_state);
 		rmi4_data->sensor_sleep = true;
 	}
@@ -3695,23 +3702,31 @@ static int synaptics_rmi4_resume_device(struct synaptics_rmi4_data *rmi4_data)
 		power_cycled = true;
 	}
 
-	if (power_cycled && bdata->power_delay_ms) {
-		unsigned long deadline = jiffies +
-				msecs_to_jiffies(bdata->power_delay_ms) + 1;
+	if (power_cycled) {
+		unsigned int power_wait_ms = bdata->power_delay_ms;
 
-		while (time_before(jiffies, deadline)) {
-			long rem = (long)(deadline - jiffies);
+		if (bdata->reset_gpio >= 0 &&
+				bdata->reset_active_ms > power_wait_ms)
+			power_wait_ms = bdata->reset_active_ms;
 
-			if (rem <= 0)
-				break;
-			if (wait_event_timeout(rmi4_data->pm_wait,
-					READ_ONCE(rmi4_data->suspend_req),
-					rem)) {
-				if (synaptics_rmi4_should_suspend(rmi4_data)) {
-					dev_dbg(dev,
-						"%s: Aborted resume cleanly\n",
-						__func__);
-					goto err_power_off;
+		if (power_wait_ms) {
+			unsigned long deadline = jiffies +
+					msecs_to_jiffies(power_wait_ms) + 1;
+
+			while (time_before(jiffies, deadline)) {
+				long rem = (long)(deadline - jiffies);
+
+				if (rem <= 0)
+					break;
+				if (wait_event_timeout(rmi4_data->pm_wait,
+						READ_ONCE(rmi4_data->suspend_req),
+						rem)) {
+					if (synaptics_rmi4_should_suspend(rmi4_data)) {
+						dev_dbg(dev,
+							"%s: Aborted resume cleanly\n",
+							__func__);
+						goto err_power_off;
+					}
 				}
 			}
 		}
@@ -3720,6 +3735,35 @@ static int synaptics_rmi4_resume_device(struct synaptics_rmi4_data *rmi4_data)
 	if (synaptics_rmi4_should_suspend(rmi4_data)) {
 		dev_dbg(dev, "%s: Aborted resume cleanly\n", __func__);
 		goto err_power_off;
+	}
+
+	if (power_cycled && bdata->reset_gpio >= 0) {
+		gpio_set_value(bdata->reset_gpio, !bdata->reset_on_state);
+		if (bdata->reset_delay_ms) {
+			unsigned long deadline = jiffies +
+					msecs_to_jiffies(bdata->reset_delay_ms) + 1;
+
+			while (time_before(jiffies, deadline)) {
+				long rem = (long)(deadline - jiffies);
+
+				if (rem <= 0)
+					break;
+				if (wait_event_timeout(rmi4_data->pm_wait,
+						READ_ONCE(rmi4_data->suspend_req),
+						rem)) {
+					if (synaptics_rmi4_should_suspend(rmi4_data)) {
+						dev_dbg(dev,
+							"%s: Aborted resume cleanly\n",
+							__func__);
+						goto err_power_off;
+					}
+				}
+			}
+		}
+		if (synaptics_rmi4_should_suspend(rmi4_data)) {
+			dev_dbg(dev, "%s: Aborted resume cleanly\n", __func__);
+			goto err_power_off;
+		}
 	}
 
 	if (power_cycled) {
@@ -3774,6 +3818,8 @@ static int synaptics_rmi4_resume_device(struct synaptics_rmi4_data *rmi4_data)
 err_power_off:
 	cancel_work_sync(&rmi4_data->irq_work);
 	if (power_cycled) {
+		if (bdata->reset_gpio >= 0)
+			gpio_set_value(bdata->reset_gpio, bdata->reset_on_state);
 		if (rmi4_data->pwr_reg)
 			regulator_disable(rmi4_data->pwr_reg);
 		else if (bdata->power_gpio >= 0)
