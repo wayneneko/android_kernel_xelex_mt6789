@@ -401,6 +401,7 @@ struct synaptics_rmi4_data {
 	bool f12_wakeup_gesture;
 	bool wakeup_gesture_en;
 	bool enable_wakeup_gesture;
+	bool f12_dt2w_hw_active;
 	bool current_status[MAX_NUMBER_OF_BUTTONS];
 #ifdef NO_0D_WHILE_2D
 	bool before_2d_status[MAX_NUMBER_OF_BUTTONS];
@@ -413,8 +414,12 @@ struct synaptics_rmi4_data {
 	unsigned short f12_ctrl20_addr;
 	bool f12_ctrl27_valid;
 	unsigned short f12_ctrl27_addr;
+	bool f12_orig_ctrl27_valid;
+	unsigned char orig_ctrl27;
 	bool f12_data4_valid;
 	unsigned short f12_data4_addr;
+	bool oem_tddi_lpwg;
+	bool dt2w_sysfs_registered;
 	bool oem_lpwg_pending;
 	bool oem_lpwg_arming;
 	bool oem_lpwg_armed;
@@ -434,6 +439,7 @@ struct synaptics_rmi4_data {
 			bool attn_only);
 
 	struct synaptics_rmi4_exp_fn_data exp_data;
+	void *fwu_handle;
 
 	struct work_struct irq_work;
 	bool   ignore_touch;

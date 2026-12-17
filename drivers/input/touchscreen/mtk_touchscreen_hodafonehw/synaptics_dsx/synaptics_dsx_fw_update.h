@@ -17,5 +17,6 @@
 #define _SYNAPTICS_DSX_FW_UPDATE_H_
 
 int synaptics_rmi4_fw_update_module_init(struct synaptics_rmi4_data *rmi4_data);
+void synaptics_rmi4_fw_update_module_remove(struct synaptics_rmi4_data *rmi4_data);
 
 #endif

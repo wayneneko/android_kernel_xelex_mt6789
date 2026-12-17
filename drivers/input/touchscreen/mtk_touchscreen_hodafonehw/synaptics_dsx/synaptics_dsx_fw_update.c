@@ -1092,14 +1092,19 @@ static int fwu_start_reflash(struct synaptics_rmi4_fwu_handle *fwu)
 	const struct firmware *fw_entry = NULL;
 	struct synaptics_rmi4_data *rmi4_data = fwu->rmi4_data;
 
-	if (rmi4_data->sensor_sleep) {
+	mutex_lock(&rmi4_data->input_dev->mutex);
+	if (rmi4_data->sensor_sleep || rmi4_data->suspend ||
+			rmi4_data->pwr_reg_disabled ||
+			READ_ONCE(rmi4_data->shutting_down)) {
+		mutex_unlock(&rmi4_data->input_dev->mutex);
 		dev_err(rmi4_data->pdev->dev.parent,
-				"%s: Sensor sleeping\n",
+				"%s: Sensor sleeping or shutting down\n",
 				__func__);
 		return -ENODEV;
 	}
 
 	rmi4_data->stay_awake = true;
+	mutex_unlock(&rmi4_data->input_dev->mutex);
 
 	pr_notice("%s: Start of reflash process\n", __func__);
 
@@ -1191,7 +1196,9 @@ exit2:
 
 	pr_notice("%s: End of reflash process\n", __func__);
 
+	mutex_lock(&rmi4_data->input_dev->mutex);
 	rmi4_data->stay_awake = false;
+	mutex_unlock(&rmi4_data->input_dev->mutex);
 
 	return retval;
 }
@@ -1257,6 +1264,11 @@ int synaptics_rmi4_fw_update_module_init(struct synaptics_rmi4_data *rmi4_data)
 	fwu->initialized = true;
 
 	fwu->fwu_workqueue = create_singlethread_workqueue("fwu_workqueue");
+	if (!fwu->fwu_workqueue) {
+		retval = -ENOMEM;
+		goto exit_free_mem;
+	}
+	rmi4_data->fwu_handle = fwu;
 	INIT_WORK(&fwu->fwu_work, fwu_startup_fw_update_work);
 	queue_work(fwu->fwu_workqueue,
 			&fwu->fwu_work);
@@ -1272,6 +1284,27 @@ exit_free_fwu:
 
 exit:
 	return retval;
+}
+
+void synaptics_rmi4_fw_update_module_remove(struct synaptics_rmi4_data *rmi4_data)
+{
+	struct synaptics_rmi4_fwu_handle *fwu;
+
+	if (!rmi4_data || !rmi4_data->fwu_handle)
+		return;
+
+	fwu = rmi4_data->fwu_handle;
+	rmi4_data->fwu_handle = NULL;
+
+	if (fwu->fwu_workqueue) {
+		cancel_work_sync(&fwu->fwu_work);
+		destroy_workqueue(fwu->fwu_workqueue);
+		fwu->fwu_workqueue = NULL;
+	}
+
+	kfree(fwu->read_config_buf);
+	kfree(fwu->img.image_name);
+	kfree(fwu);
 }
 
 MODULE_AUTHOR("Synaptics, Inc.");

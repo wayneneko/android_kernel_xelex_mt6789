@@ -431,20 +431,28 @@ static struct platform_driver tpd_driver = {
 	},
 };
 static struct tpd_driver_t *g_tpd_drv;
+static DEFINE_MUTEX(tpd_drv_mutex);
+static bool tpd_misc_registered;
+static bool tpd_pdrv_registered;
 #if IS_ENABLED(CONFIG_DRM_MEDIATEK)
 /* hh: use disp_notifier */
 static struct notifier_block tpd_disp_notifier;
+static bool tpd_disp_notifier_registered;
 /* use disp_notifier */
 #endif
 #if IS_ENABLED(CONFIG_FB)
 /* hh: use fb_notifier */
 static struct notifier_block tpd_fb_notifier;
+static bool tpd_fb_notifier_registered;
 /* use fb_notifier */
 #endif
 static void touch_resume_workqueue_callback(struct work_struct *work)
 {
+	struct tpd_driver_t *drv = READ_ONCE(g_tpd_drv);
+
 	TPD_DEBUG("GTP %s\n", __func__);
-	g_tpd_drv->resume(NULL);
+	if (drv && drv->resume)
+		drv->resume(NULL);
 	WRITE_ONCE(tpd_suspend_flag, 0);
 }
 
@@ -453,12 +461,14 @@ int  tpd_disp_notifier_callback(
 			struct notifier_block *self,
 			unsigned long event, void *data)
 {
+	struct tpd_driver_t *drv = READ_ONCE(g_tpd_drv);
 	int err = 0;
 	int *evdata = (int *)data;
 	if (event == MTK_DISP_EVENT_BLANK) {
 		TPD_DEBUG("%s IN", __func__);
 		if (*evdata == MTK_DISP_BLANK_UNBLANK) {
-			if (g_tpd_drv && READ_ONCE(tpd_suspend_flag)) {
+			if (drv && READ_ONCE(tpd_suspend_flag) &&
+					touch_resume_workqueue) {
 				err = queue_work(touch_resume_workqueue,
 							&touch_resume_work);
 				if (!err) {
@@ -467,24 +477,25 @@ int  tpd_disp_notifier_callback(
 				}
 			}
 		} else if (*evdata == MTK_DISP_BLANK_POWERDOWN) {
-			if (g_tpd_drv && g_tpd_drv->suspend_post &&
+			if (drv && drv->suspend_post &&
 					READ_ONCE(tpd_suspend_flag)) {
-				g_tpd_drv->suspend_post(NULL);
+				drv->suspend_post(NULL);
 			}
 		}
 		TPD_DEBUG("%s OUT", __func__);
 	} else if (event == MTK_DISP_EARLY_EVENT_BLANK) {
 		TPD_DMESG("%s IN", __func__);
 		if (*evdata == MTK_DISP_BLANK_POWERDOWN) {
-			if (g_tpd_drv) {
+			if (drv) {
 				cancel_work_sync(&touch_resume_work);
-				g_tpd_drv->suspend(NULL);
+				if (drv->suspend)
+					drv->suspend(NULL);
 			}
 			WRITE_ONCE(tpd_suspend_flag, 1);
 		} else if (*evdata == MTK_DISP_BLANK_UNBLANK) {
-			if (g_tpd_drv && g_tpd_drv->resume_early &&
+			if (drv && drv->resume_early &&
 					READ_ONCE(tpd_suspend_flag)) {
-				g_tpd_drv->resume_early(NULL);
+				drv->resume_early(NULL);
 			}
 		}
 		TPD_DMESG("%s OUT", __func__);
@@ -497,6 +508,7 @@ static int tpd_fb_notifier_callback(
 			struct notifier_block *self,
 			unsigned long event, void *data)
 {
+	struct tpd_driver_t *drv = READ_ONCE(g_tpd_drv);
 	struct fb_event *evdata = NULL;
 	int blank;
 	int err = 0;
@@ -513,7 +525,8 @@ static int tpd_fb_notifier_callback(
 	switch (blank) {
 	case FB_BLANK_UNBLANK:
 		TPD_DMESG("LCD ON Notify\n");
-		if (g_tpd_drv && tpd_suspend_flag) {
+		if (drv && READ_ONCE(tpd_suspend_flag) &&
+				touch_resume_workqueue) {
 			err = queue_work(touch_resume_workqueue,
 						&touch_resume_work);
 			if (!err) {
@@ -524,13 +537,16 @@ static int tpd_fb_notifier_callback(
 		break;
 	case FB_BLANK_POWERDOWN:
 		TPD_DMESG("LCD OFF Notify\n");
-		if (g_tpd_drv && !tpd_suspend_flag) {
-			err = cancel_work_sync(&touch_resume_work);
-			if (!err)
-				TPD_DMESG("cancel resume_workqueue failed\n");
-			g_tpd_drv->suspend(NULL);
+		if (drv && !READ_ONCE(tpd_suspend_flag)) {
+			if (touch_resume_workqueue) {
+				err = cancel_work_sync(&touch_resume_work);
+				if (!err)
+					TPD_DMESG("cancel resume_workqueue failed\n");
+			}
+			if (drv->suspend)
+				drv->suspend(NULL);
 		}
-		tpd_suspend_flag = 1;
+		WRITE_ONCE(tpd_suspend_flag, 1);
 		break;
 	default:
 		break;
@@ -542,14 +558,18 @@ static int tpd_fb_notifier_callback(
 int tpd_driver_add(struct tpd_driver_t *tpd_drv)
 {
 	int i;
+	int ret = 0;
 
-	if (g_tpd_drv != NULL) {
+	/* check parameter */
+	if (tpd_drv == NULL || tpd_drv->tpd_device_name == NULL)
+		return -1;
+
+	mutex_lock(&tpd_drv_mutex);
+	if (READ_ONCE(g_tpd_drv) != NULL) {
 		TPD_DMESG("touch driver exist\n");
+		mutex_unlock(&tpd_drv_mutex);
 		return -1;
 	}
-	/* check parameter */
-	if (tpd_drv == NULL)
-		return -1;
 	tpd_drv->tpd_have_button = tpd_dts_data.use_tpd_button;
 	/* R-touch */
 	if (strcmp(tpd_drv->tpd_device_name, "generic") == 0) {
@@ -559,6 +579,7 @@ int tpd_driver_add(struct tpd_driver_t *tpd_drv)
 		tpd_driver_list[0].resume = tpd_drv->resume;
 		tpd_driver_list[0].get_tp_firmware_version = tpd_drv->get_tp_firmware_version;
 		tpd_driver_list[0].tpd_have_button = tpd_drv->tpd_have_button;
+		mutex_unlock(&tpd_drv_mutex);
 		return 0;
 	}
 	for (i = 1; i < TP_DRV_MAX_COUNT; i++) {
@@ -579,28 +600,37 @@ int tpd_driver_add(struct tpd_driver_t *tpd_drv)
 			break;
 		}
 		if (strcmp(tpd_driver_list[i].tpd_device_name,
-			tpd_drv->tpd_device_name) == 0)
-			return 1;	/* driver exist */
+			tpd_drv->tpd_device_name) == 0) {
+			ret = 1;	/* driver exist */
+			break;
+		}
 	}
+	mutex_unlock(&tpd_drv_mutex);
 
-	return 0;
+	return ret;
 }
 
 int tpd_driver_remove(struct tpd_driver_t *tpd_drv)
 {
 	int i = 0;
 	/* check parameter */
-	if (tpd_drv == NULL)
+	if (tpd_drv == NULL || tpd_drv->tpd_device_name == NULL)
 		return -1;
+
+	mutex_lock(&tpd_drv_mutex);
 	for (i = 0; i < TP_DRV_MAX_COUNT; i++) {
 		/* find it */
-		if (strcmp(tpd_driver_list[i].tpd_device_name,
+		if (tpd_driver_list[i].tpd_device_name != NULL &&
+				strcmp(tpd_driver_list[i].tpd_device_name,
 				tpd_drv->tpd_device_name) == 0) {
+			if (READ_ONCE(g_tpd_drv) == &tpd_driver_list[i])
+				WRITE_ONCE(g_tpd_drv, NULL);
 			memset(&tpd_driver_list[i], 0,
 				sizeof(struct tpd_driver_t));
 			break;
 		}
 	}
+	mutex_unlock(&tpd_drv_mutex);
 	return 0;
 }
 
@@ -614,14 +644,33 @@ static void tpd_create_attributes(struct device *dev, struct tpd_attrs *attrs)
 	}
 }
 
+static void tpd_remove_attributes(struct device *dev, struct tpd_attrs *attrs)
+{
+	int num = attrs->num;
+
+	for (; num > 0;)
+		device_remove_file(dev, attrs->attr[--num]);
+}
+
 static int tp_debug_read(struct seq_file *m, void *v)
 {
-	if (g_tpd_drv->get_tp_firmware_version != NULL) {
-		seq_printf(m, "%s\n%s\n", g_tpd_drv->tpd_device_name,g_tpd_drv->get_tp_firmware_version());
-	} else {
-		seq_printf(m, "%s\n%s\n", g_tpd_drv->tpd_device_name,"firmware version:not support");
+	struct tpd_driver_t *drv;
+	const char *name;
+
+	mutex_lock(&tpd_drv_mutex);
+	drv = READ_ONCE(g_tpd_drv);
+	if (!drv) {
+		seq_puts(m, "none\nfirmware version:not support\n");
+		mutex_unlock(&tpd_drv_mutex);
+		return 0;
 	}
-	
+	name = drv->tpd_device_name ? drv->tpd_device_name : "unknown";
+	if (drv->get_tp_firmware_version != NULL)
+		seq_printf(m, "%s\n%s\n", name, drv->get_tp_firmware_version());
+	else
+		seq_printf(m, "%s\n%s\n", name, "firmware version:not support");
+	mutex_unlock(&tpd_drv_mutex);
+
 	return 0;
 };
 
@@ -633,6 +682,8 @@ static int proc_hodafone_tp_open(struct inode *inode, struct file *file)
 static const struct proc_ops hodafone_tpd_fops = {
 	.proc_read = seq_read,
 	.proc_open = proc_hodafone_tp_open,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
 };
 
 
@@ -653,16 +704,28 @@ static int tpd_probe(struct platform_device *pdev)
 
 	if (misc_register(&tpd_misc_device))
 		pr_info("mtk_tpd: tpd_misc_device register failed\n");
+	else
+		tpd_misc_registered = true;
 	tpd_get_gpio_info(pdev);
 	tpd = kmalloc(sizeof(struct tpd_device), GFP_KERNEL);
-	if (tpd == NULL)
+	if (tpd == NULL) {
+		if (tpd_misc_registered) {
+			misc_deregister(&tpd_misc_device);
+			tpd_misc_registered = false;
+		}
 		return -ENOMEM;
+	}
 	memset(tpd, 0, sizeof(struct tpd_device));
 
 	/* allocate input device */
 	tpd->dev = input_allocate_device();
 	if (tpd->dev == NULL) {
 		kfree(tpd);
+		tpd = NULL;
+		if (tpd_misc_registered) {
+			misc_deregister(&tpd_misc_device);
+			tpd_misc_registered = false;
+		}
 		return -ENOMEM;
 	}
 	/* TPD_RES_X = simple_strtoul(LCM_WIDTH, NULL, 0); */
@@ -758,14 +821,21 @@ static int tpd_probe(struct platform_device *pdev)
 	}
 	if (g_tpd_drv == NULL) {
 		if (tpd_driver_list[0].tpd_device_name != NULL) {
-			g_tpd_drv = &tpd_driver_list[0];
+			WRITE_ONCE(g_tpd_drv, &tpd_driver_list[0]);
 			/* touch_type:0: r-touch, 1: C-touch */
 			touch_type = 0;
 			g_tpd_drv->tpd_local_init();
 			TPD_DMESG("Generic touch panel driver\n");
 		} else {
 			TPD_DMESG("no touch driver is loaded!!\n");
-			return 0;
+			input_free_device(tpd->dev);
+			kfree(tpd);
+			tpd = NULL;
+			if (tpd_misc_registered) {
+				misc_deregister(&tpd_misc_device);
+				tpd_misc_registered = false;
+			}
+			return -ENODEV;
 		}
 	}
 	touch_resume_workqueue = create_singlethread_workqueue("touch_resume");
@@ -773,13 +843,17 @@ static int tpd_probe(struct platform_device *pdev)
 #if IS_ENABLED(CONFIG_DRM_MEDIATEK)
 	tpd_disp_notifier.notifier_call = tpd_disp_notifier_callback;
 	if (mtk_disp_notifier_register("mtk-touch", &tpd_disp_notifier))
-		TPD_DMESG("Failed to register disp notifier client:%d");
+		TPD_DMESG("Failed to register disp notifier client\n");
+	else
+		tpd_disp_notifier_registered = true;
 #endif
 #if IS_ENABLED(CONFIG_FB)
 	/* use fb_notifier */
 	tpd_fb_notifier.notifier_call = tpd_fb_notifier_callback;
 	if (fb_register_client(&tpd_fb_notifier))
 		TPD_DMESG("register fb_notifier fail!\n");
+	else
+		tpd_fb_notifier_registered = true;
 #endif
 	/* TPD_TYPE_CAPACITIVE handle */
 	if (touch_type == 1) {
@@ -835,11 +909,57 @@ static int tpd_probe(struct platform_device *pdev)
 }
 static int tpd_remove(struct platform_device *pdev)
 {
-	input_unregister_device(tpd->dev);
+	struct tpd_driver_t *drv;
+
 	/*add by hodafone begin*/
-	if (tp_proc_entry)
+	if (tp_proc_entry) {
 		remove_proc_entry(PROC_NAME, NULL);
+		tp_proc_entry = NULL;
+	}
 	/*add by hodafone end*/
+
+	mutex_lock(&tpd_drv_mutex);
+	drv = READ_ONCE(g_tpd_drv);
+	if (drv && drv->attrs.num)
+		tpd_remove_attributes(&pdev->dev, &drv->attrs);
+	WRITE_ONCE(g_tpd_drv, NULL);
+	mutex_unlock(&tpd_drv_mutex);
+
+#if IS_ENABLED(CONFIG_DRM_MEDIATEK)
+	if (tpd_disp_notifier_registered) {
+		mtk_disp_notifier_unregister(&tpd_disp_notifier);
+		tpd_disp_notifier_registered = false;
+	}
+#endif
+#if IS_ENABLED(CONFIG_FB)
+	if (tpd_fb_notifier_registered) {
+		fb_unregister_client(&tpd_fb_notifier);
+		tpd_fb_notifier_registered = false;
+	}
+#endif
+	if (touch_resume_workqueue) {
+		cancel_work_sync(&touch_resume_work);
+		destroy_workqueue(touch_resume_workqueue);
+		touch_resume_workqueue = NULL;
+	}
+
+	if (tpd) {
+		if (tpd_register_flag) {
+			input_unregister_device(tpd->dev);
+			tpd_register_flag = 0;
+		} else if (tpd->dev) {
+			input_free_device(tpd->dev);
+		}
+		tpd->dev = NULL;
+		kfree(tpd);
+		tpd = NULL;
+	}
+
+	if (tpd_misc_registered) {
+		misc_deregister(&tpd_misc_device);
+		tpd_misc_registered = false;
+	}
+
 	return 0;
 }
 
@@ -849,6 +969,8 @@ static void tpd_init_work_callback(struct work_struct *work)
 	TPD_DEBUG("MediaTek touch panel driver init\n");
 	if (platform_driver_register(&tpd_driver) != 0)
 		TPD_DMESG("unable to register touch panel driver.\n");
+	else
+		WRITE_ONCE(tpd_pdrv_registered, true);
 }
 
 static int __init tpd_device_init(void)
@@ -880,23 +1002,43 @@ static int __init tpd_device_init(void)
 static void __exit tpd_device_exit(void)
 {
 	TPD_DMESG("MediaTek touch panel driver exit\n");
-	tpd_log_exit();
+	if (tpd_init_workqueue) {
+		cancel_work_sync(&tpd_init_work);
+		destroy_workqueue(tpd_init_workqueue);
+		tpd_init_workqueue = NULL;
+	}
+	if (READ_ONCE(tpd_pdrv_registered)) {
+		platform_driver_unregister(&tpd_driver);
+		WRITE_ONCE(tpd_pdrv_registered, false);
+	}
+#if IS_ENABLED(CONFIG_DRM_MEDIATEK)
+	if (tpd_disp_notifier_registered) {
+		mtk_disp_notifier_unregister(&tpd_disp_notifier);
+		tpd_disp_notifier_registered = false;
+	}
+#endif
+#if IS_ENABLED(CONFIG_FB)
+	if (tpd_fb_notifier_registered) {
+		fb_unregister_client(&tpd_fb_notifier);
+		tpd_fb_notifier_registered = false;
+	}
+#endif
+	if (touch_resume_workqueue) {
+		cancel_work_sync(&touch_resume_work);
+		destroy_workqueue(touch_resume_workqueue);
+		touch_resume_workqueue = NULL;
+	}
+	if (tpd_misc_registered) {
+		misc_deregister(&tpd_misc_device);
+		tpd_misc_registered = false;
+	}
 #ifdef CONFIG_TOUCHSCREEN_SYNAPTICS_DSX_I2C
 	synaptics_dsx_module_exit();
 #endif
 #ifdef CONFIG_TOUCHSCREEN_Q20_TOUCH
 	s2716b_ts_module_exit();
 #endif
-	/* input_unregister_device(tpd->dev); */
-#if IS_ENABLED(CONFIG_DRM_MEDIATEK)
-	mtk_disp_notifier_unregister(&tpd_disp_notifier);
-#endif
-#if IS_ENABLED(CONFIG_FB)
-	fb_unregister_client(&tpd_fb_notifier);
-#endif
-	cancel_work_sync(&tpd_init_work);
-	destroy_workqueue(tpd_init_workqueue);
-	platform_driver_unregister(&tpd_driver);
+	tpd_log_exit();
 	TPD_DMESG("Touch exit done\n");
 }
 
