@@ -97,4 +97,11 @@ config MTK_SOCINFO
 	  Say yes here to support the MediaTek SoCInfo driver, providing
 	  information about the SoC to user space.
 
+config MTK_Q30_STANDBY_RAIL
+	bool "Xelex Q30 Standby Rail Power Management Driver"
+	depends on ARCH_MEDIATEK && OF && GPIOLIB
+	help
+	  Gate the Xelex Q30 (Zinwa P26) GPIO 50 standby board rail low
+	  during s2idle system suspend and restore it high in resume_early.
+
 endmenu

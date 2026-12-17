@@ -59,7 +59,11 @@
 			retain-state-suspended;
 		};
 	};
-	
+
+	q30_standby_rail: q30-standby-rail {
+		compatible = "xelex,q30-standby-rail";
+		rail-gpios = <&pio 50 0>;
+	};
 };
 
 
