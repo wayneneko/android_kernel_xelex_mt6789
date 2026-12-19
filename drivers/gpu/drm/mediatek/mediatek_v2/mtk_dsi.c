@@ -1302,9 +1302,10 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	if (READ_ONCE(dsi->p26_rails_unpowered))
 		return -EIO;
 	if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL) {
-		dsi->p26_recovery_clk_dropped = false;
-		if (++dsi->clk_refcnt != 1)
+		if (++dsi->clk_refcnt != 1) {
+			WRITE_ONCE(dsi->p26_recovery_clk_dropped, false);
 			return 0;
+		}
 	}
 	if (dsi->encoder.dev)
 		priv = dsi->encoder.dev->dev_private;
@@ -1371,9 +1372,10 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 			unsigned long flags;
 
 			spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
-			dsi->dsi_reg_accessible = true;
+			WRITE_ONCE(dsi->dsi_reg_accessible, true);
 			spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
 		}
+		WRITE_ONCE(dsi->p26_recovery_clk_dropped, false);
 	}
 
 	mtk_dsi_config_null_packet(dsi);
@@ -3197,6 +3199,7 @@ static void mtk_dsi_handle_cmd_te_irq(struct mtk_dsi *dsi)
 	ktime_t now;
 	s64 delta_ns = 0;
 	bool emit_hw_tick = false;
+	bool set_gce_te = false;
 	bool log_diag = false;
 	bool sched_pll = false;
 	struct p26_te_diag_snapshot snap = { 0 };
@@ -3223,9 +3226,12 @@ static void mtk_dsi_handle_cmd_te_irq(struct mtk_dsi *dsi)
 		dsi->te_last_edge = now;
 		dsi->te_vblank_anchor = now;
 		emit_hw_tick = dsi->trig_loop_active;
+		set_gce_te = dsi->trig_loop_active &&
+			     dsi->dsi_reg_accessible &&
+			     !READ_ONCE(dsi->p26_recovering);
 		spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
 		if (emit_hw_tick)
-			mtk_dsi_emit_vsync_tick(dsi, now, true);
+			mtk_dsi_emit_vsync_tick(dsi, now, set_gce_te);
 		return;
 	}
 
@@ -3435,7 +3441,9 @@ static enum hrtimer_restart mtk_dsi_vsync_hrtimer_fn(struct hrtimer *timer)
 		set_gce_te = false;
 	} else {
 		emit_tick = true;
-		set_gce_te = dsi->trig_loop_active && dsi->dsi_reg_accessible;
+		set_gce_te = dsi->trig_loop_active &&
+			     dsi->dsi_reg_accessible &&
+			     !READ_ONCE(dsi->p26_recovering);
 	}
 
 	next_exp = mtk_dsi_calc_next_vsync_locked(dsi, now, 2000000LL);
@@ -3451,6 +3459,66 @@ static enum hrtimer_restart mtk_dsi_vsync_hrtimer_fn(struct hrtimer *timer)
 		mtk_dsi_emit_vsync_tick(dsi, now, set_gce_te);
 
 	return HRTIMER_RESTART;
+}
+
+static inline bool mtk_dsi_clks_dropped(struct mtk_dsi *dsi)
+{
+	return disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL &&
+	       (READ_ONCE(dsi->p26_shutdown_rails_off) ||
+		READ_ONCE(dsi->p26_rails_unpowered) ||
+		READ_ONCE(dsi->p26_recovering) ||
+		READ_ONCE(dsi->p26_recovery_clk_dropped)) &&
+	       (READ_ONCE(dsi->clk_refcnt) <= 0 ||
+		!READ_ONCE(dsi->dsi_reg_accessible));
+}
+
+bool mtk_dsi_is_trig_blocked(struct drm_crtc *crtc)
+{
+	struct mtk_drm_crtc *mtk_crtc;
+	struct mtk_ddp_comp *output_comp;
+	struct mtk_dsi *dsi;
+
+	if (!crtc || disp_helper_get_stage() != DISP_HELPER_STAGE_NORMAL)
+		return false;
+
+	mtk_crtc = to_mtk_crtc(crtc);
+	if (!mtk_crtc)
+		return false;
+
+	output_comp = mtk_ddp_comp_request_output(mtk_crtc);
+	if (!output_comp && drm_crtc_index(crtc) == 0 &&
+	    crtc->dev && crtc->dev->dev_private) {
+		struct mtk_drm_private *priv = crtc->dev->dev_private;
+
+		output_comp = priv->ddp_comp[DDP_COMPONENT_DSI0];
+	}
+	if (!output_comp || mtk_ddp_comp_get_type(output_comp->id) != MTK_DSI)
+		return false;
+
+	dsi = container_of(output_comp, struct mtk_dsi, ddp_comp);
+	if (dsi->is_slave && dsi->master_dsi)
+		dsi = dsi->master_dsi;
+
+	if (!mtk_dsi_is_cmd_mode(&dsi->ddp_comp))
+		return false;
+
+	if (READ_ONCE(dsi->p26_shutdown_rails_off) ||
+	    READ_ONCE(dsi->p26_rails_unpowered))
+		return true;
+
+	if (!READ_ONCE(dsi->output_en) &&
+	    READ_ONCE(dsi->p26_recovery_clk_dropped) &&
+	    (READ_ONCE(dsi->clk_refcnt) <= 0 ||
+	     !READ_ONCE(dsi->dsi_reg_accessible)))
+		return true;
+
+	if (dsi->slave_dsi && !READ_ONCE(dsi->output_en) &&
+	    READ_ONCE(dsi->slave_dsi->p26_recovery_clk_dropped) &&
+	    (READ_ONCE(dsi->slave_dsi->clk_refcnt) <= 0 ||
+	     !READ_ONCE(dsi->slave_dsi->dsi_reg_accessible)))
+		return true;
+
+	return false;
 }
 
 void mtk_dsi_cmd_vsync_start(struct drm_crtc *crtc)
@@ -3906,10 +3974,8 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
 
 	if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL) {
 		if (dsi->clk_refcnt == 0) {
-			if (dsi->p26_recovery_clk_dropped) {
-				dsi->p26_recovery_clk_dropped = false;
+			if (READ_ONCE(dsi->p26_recovery_clk_dropped))
 				return;
-			}
 			if (system_state == SYSTEM_RUNNING &&
 			    !READ_ONCE(dsi->p26_shutdown_rails_off) &&
 			    !READ_ONCE(dsi->p26_rails_unpowered))
@@ -3926,7 +3992,7 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
 			unsigned long flags;
 
 			spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
-			dsi->dsi_reg_accessible = false;
+			WRITE_ONCE(dsi->dsi_reg_accessible, false);
 			dsi->te_probe_active = false;
 			writel(0, dsi->regs + DSI_INTEN);
 			spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
@@ -5050,6 +5116,8 @@ static void mtk_dsi_rearm_te_probe_locked(struct mtk_dsi *dsi)
 
 static int mtk_dsi_p26_cold_recover(struct mtk_dsi *dsi, const char *reason)
 {
+	struct mtk_drm_crtc *mtk_crtc = dsi && dsi->encoder.crtc ?
+		to_mtk_crtc(dsi->encoder.crtc) : NULL;
 	unsigned long flags;
 	struct p26_te_diag_snapshot snap = { 0 };
 	bool log_snap = false;
@@ -5059,6 +5127,7 @@ static int mtk_dsi_p26_cold_recover(struct mtk_dsi *dsi, const char *reason)
 	int ret;
 
 	if (!dsi || dsi->is_slave || dsi->slave_dsi || !dsi->panel ||
+	    disp_helper_get_stage() != DISP_HELPER_STAGE_NORMAL ||
 	    !dsi->ext || !dsi->ext->funcs || !dsi->ext->funcs->cold_recover)
 		return -EOPNOTSUPP;
 	if (system_state != SYSTEM_RUNNING)
@@ -5068,6 +5137,29 @@ static int mtk_dsi_p26_cold_recover(struct mtk_dsi *dsi, const char *reason)
 
 	pr_warn("[P26-TE-DIAG] Triggering cold panel recovery (reason=%s cnt=%u)\n",
 		reason, dsi->p26_cold_recover_cnt + 1U);
+
+	/*
+	 * Quiesce any active CLIENT_TRIG_LOOP before masking IRQs or powering
+	 * off DSI PHY/clocks so GCE never races with LP-00 teardown or LP-11
+	 * re-init (e.g. ESD recovery or stale EVENT_STREAM_BLOCK=1 wake).
+	 * Callers restart CLIENT_TRIG_LOOP after restoring CMD_MODE + HS clock.
+	 */
+	if (mtk_crtc && mtk_crtc_with_trigger_loop(&mtk_crtc->base) &&
+	    !IS_ERR_OR_NULL(mtk_crtc->trig_loop_cmdq_handle)) {
+		mtk_crtc_stop_trig_loop(&mtk_crtc->base);
+		if (mtk_crtc->gce_obj.client[CLIENT_CFG]) {
+			struct cmdq_pkt *handle;
+
+			mtk_crtc_pkt_create(&handle, &mtk_crtc->base,
+				mtk_crtc->gce_obj.client[CLIENT_CFG]);
+			if (!IS_ERR_OR_NULL(handle)) {
+				cmdq_pkt_clear_event(handle,
+					mtk_crtc->gce_obj.event[EVENT_STREAM_BLOCK]);
+				cmdq_pkt_flush(handle);
+				cmdq_pkt_destroy(handle);
+			}
+		}
+	}
 
 	/*
 	 * 1. Put MT6789 DSI host & D-PHY into true ULPS / powered-off state
@@ -5085,8 +5177,12 @@ static int mtk_dsi_p26_cold_recover(struct mtk_dsi *dsi, const char *reason)
 	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
 
 	saved_clk_cnt = dsi->clk_refcnt;
-	if (was_unpowered && saved_clk_cnt < 2)
-		saved_clk_cnt = 2;
+	if (was_unpowered) {
+		int target_clk_cnt = (mtk_crtc && mtk_crtc->enabled) ? 2 : 1;
+
+		if (saved_clk_cnt < target_clk_cnt)
+			saved_clk_cnt = target_clk_cnt;
+	}
 	if (dsi->clk_refcnt > 0 && READ_ONCE(dsi->dsi_reg_accessible)) {
 		writel(0, dsi->regs + DSI_START);
 		mtk_dsi_mask(dsi, DSI_TXRX_CTRL, EXT_TE_EN, 0);
@@ -5097,8 +5193,13 @@ static int mtk_dsi_p26_cold_recover(struct mtk_dsi *dsi, const char *reason)
 		mtk_dsi_disable(dsi);
 		mtk_dsi_stop(dsi);
 	}
-	while (dsi->clk_refcnt > 1)
+	while (dsi->clk_refcnt > 1) {
+		int prev_cnt = dsi->clk_refcnt;
+
 		mtk_dsi_poweroff(dsi);
+		if (dsi->clk_refcnt == prev_cnt)
+			break;
+	}
 	if (dsi->clk_refcnt > 0)
 		mtk_dsi_poweroff(dsi);
 
@@ -5110,13 +5211,13 @@ static int mtk_dsi_p26_cold_recover(struct mtk_dsi *dsi, const char *reason)
 	ret = dsi->ext->funcs->cold_recover(dsi->panel,
 					    MTK_PANEL_COLD_RECOVER_POWER_CYCLE);
 	if (ret == -ESHUTDOWN) {
-		dsi->output_en = false;
+		WRITE_ONCE(dsi->output_en, false);
 		WRITE_ONCE(dsi->p26_shutdown_rails_off, true);
 		WRITE_ONCE(dsi->p26_recovering, false);
 		return ret;
 	}
 	if (ret == -EBUSY && was_unpowered) {
-		dsi->output_en = false;
+		WRITE_ONCE(dsi->output_en, false);
 		WRITE_ONCE(dsi->p26_recovering, false);
 		return ret;
 	}
@@ -5129,9 +5230,9 @@ static int mtk_dsi_p26_cold_recover(struct mtk_dsi *dsi, const char *reason)
 		 */
 		dsi->ext->funcs->cold_recover(dsi->panel,
 					      MTK_PANEL_COLD_RECOVER_ABORT);
-		dsi->output_en = false;
+		WRITE_ONCE(dsi->output_en, false);
 		WRITE_ONCE(dsi->p26_rails_unpowered, true);
-		dsi->p26_recovery_clk_dropped = true;
+		WRITE_ONCE(dsi->p26_recovery_clk_dropped, true);
 		WRITE_ONCE(dsi->p26_recovering, false);
 		pr_err("[P26-TE-DIAG] Cold rail power-cycle failed (%d)\n", ret);
 		return ret;
@@ -5149,14 +5250,16 @@ static int mtk_dsi_p26_cold_recover(struct mtk_dsi *dsi, const char *reason)
 		if (ret != -EBUSY)
 			dsi->ext->funcs->cold_recover(
 				dsi->panel, MTK_PANEL_COLD_RECOVER_ABORT);
-		dsi->output_en = false;
-		dsi->p26_recovery_clk_dropped = true;
+		WRITE_ONCE(dsi->output_en, false);
+		WRITE_ONCE(dsi->p26_recovery_clk_dropped, true);
 		WRITE_ONCE(dsi->p26_recovering, false);
 		pr_err("[P26-TE-DIAG] Failed to re-enable DSI after rail cycle\n");
 		return -EIO;
 	}
 	while (dsi->clk_refcnt < saved_clk_cnt) {
-		if (mtk_dsi_poweron(dsi) < 0)
+		int prev_cnt = dsi->clk_refcnt;
+
+		if (mtk_dsi_poweron(dsi) < 0 || dsi->clk_refcnt == prev_cnt)
 			break;
 	}
 
@@ -5271,6 +5374,24 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi,
 	unsigned int mode_id = mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX];
 	unsigned int mode_chg_index = 0;
 	bool recovered_in_prepare = false;
+	bool was_clk_dropped =
+		(disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL &&
+		 (READ_ONCE(dsi->p26_recovery_clk_dropped) ||
+		  READ_ONCE(dsi->p26_rails_unpowered)) &&
+		 dsi->clk_refcnt == 0);
+	bool slave_was_clk_dropped =
+		(disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL &&
+		 dsi->slave_dsi &&
+		 READ_ONCE(dsi->slave_dsi->p26_recovery_clk_dropped) &&
+		 dsi->slave_dsi->clk_refcnt == 0);
+	bool is_p26_cmd_dsi =
+		(disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL &&
+		 !dsi->is_slave && !dsi->slave_dsi &&
+		 dsi->ddp_comp.id == DDP_COMPONENT_DSI0 &&
+		 mtk_dsi_is_cmd_mode(&dsi->ddp_comp) &&
+		 dsi->ext && dsi->ext->funcs &&
+		 (dsi->ext->funcs->cold_recover ||
+		  dsi->ext->funcs->shutdown_rails));
 
 	DDPINFO("%s +\n", __func__);
 
@@ -5279,10 +5400,157 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi,
 			mtk_dsi_pre_cmd(dsi, crtc);
 			mtk_output_en_doze_switch(dsi);
 			mtk_dsi_post_cmd(dsi, crtc);
+		} else if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL &&
+			   !dsi->is_slave && !dsi->slave_dsi &&
+			   dsi->ddp_comp.id == DDP_COMPONENT_DSI0 &&
+			   mtk_dsi_is_cmd_mode(&dsi->ddp_comp) &&
+			   mtk_crtc && mtk_crtc->enabled &&
+			   !new_doze_state && !dsi->doze_enabled &&
+			   !dsi->p26_coldboot_dcs_done &&
+			   system_state == SYSTEM_RUNNING &&
+			   !READ_ONCE(dsi->p26_shutdown_rails_off) &&
+			   READ_ONCE(dsi->dsi_reg_accessible) &&
+			   dsi->clk_refcnt > 0 &&
+			   dsi->ext && dsi->ext->funcs &&
+			   dsi->ext->funcs->cold_recover) {
+			bool stopped_trig = false;
+			bool stopped_cfg = false;
+			bool recovered = false;
+			int rec_ret = 0;
+
+			/*
+			 * Initial LK->Linux boot handover: stop CLIENT_TRIG_LOOP
+			 * and cancel any in-flight/stalled pre-modeset
+			 * CLIENT_CFG jobs (matching mtk_drm_esd_recover()),
+			 * clear EVENT_STREAM_BLOCK on the empty CLIENT_CFG
+			 * channel, then verify R63419 DDIC liveness before
+			 * Frame 1 so static users like Recovery minui self-heal
+			 * without waiting for mtk_dsi_leave_idle().
+			 */
+			if (mtk_crtc_with_trigger_loop(crtc) &&
+			    !IS_ERR_OR_NULL(mtk_crtc->trig_loop_cmdq_handle)) {
+				mtk_crtc_stop_trig_loop(crtc);
+				stopped_trig = true;
+			}
+			if (mtk_crtc->gce_obj.client[CLIENT_CFG]) {
+				struct cmdq_pkt *handle;
+
+				cmdq_mbox_stop(
+					mtk_crtc->gce_obj.client[CLIENT_CFG]);
+				stopped_cfg = true;
+				mtk_crtc_pkt_create(&handle, &mtk_crtc->base,
+					mtk_crtc->gce_obj.client[CLIENT_CFG]);
+				if (!IS_ERR_OR_NULL(handle)) {
+					cmdq_pkt_clear_event(handle,
+						mtk_crtc->gce_obj.event[EVENT_STREAM_BLOCK]);
+					cmdq_pkt_flush(handle);
+					cmdq_pkt_destroy(handle);
+				}
+			}
+
+			dsi->p26_coldboot_dcs_done = true;
+			if (!mtk_dsi_p26_lp_dcs_sync(dsi, true, true)) {
+				rec_ret = mtk_dsi_p26_cold_recover(
+					dsi, "boot_dcs_dead");
+
+				if (rec_ret == 0) {
+					recovered = true;
+					dsi->p26_ddic_dead = false;
+				} else if (rec_ret != -EOPNOTSUPP) {
+					if (rec_ret == -EBUSY)
+						dsi->p26_coldboot_dcs_done = false;
+					dsi->p26_ddic_dead = true;
+				}
+
+				if (dsi->clk_refcnt > 0 &&
+				    READ_ONCE(dsi->dsi_reg_accessible) &&
+				    rec_ret != -EOPNOTSUPP) {
+					/*
+					 * Restore CMD_MODE + HS clock whenever
+					 * cold_recover() kept DSI powered. If
+					 * DDIC remains dead (Stage 1 INIT/sync
+					 * failure or early -ESHUTDOWN before
+					 * recovery), keep EXT_TE_EN cleared
+					 * persistently via p26_ddic_dead so
+					 * CLIENT_TRIG_LOOP never wedges
+					 * DSI_BUSY waiting for HW TE.
+					 */
+					if (rec_ret == -ESHUTDOWN) {
+						mtk_dsi_mask(dsi,
+							     DSI_TXRX_CTRL,
+							     EXT_TE_EN, 0);
+					} else {
+						if (is_bdg_supported()) {
+							bdg_rx_reset(NULL);
+							bdg_tx_reset(
+								DISP_BDG_DSI0,
+								NULL);
+							mtk_dsi_mask(dsi,
+								DSI_TXRX_CTRL,
+								EXT_TE_EN,
+								dsi->p26_ddic_dead ?
+								0 : EXT_TE_EN);
+						} else {
+							mtk_dsi_mask(dsi,
+								DSI_TXRX_CTRL,
+								(EXT_TE_EN |
+								 HSTX_CKLP_EN),
+								dsi->p26_ddic_dead ?
+								HSTX_CKLP_EN :
+								(EXT_TE_EN |
+								 HSTX_CKLP_EN));
+						}
+						mtk_dsi_set_mode(dsi);
+						mtk_dsi_clk_hs_mode(dsi, 1);
+					}
+				}
+			} else {
+				dsi->p26_ddic_dead = false;
+			}
+
+			if (!recovered && rec_ret != -ESHUTDOWN &&
+			    system_state == SYSTEM_RUNNING &&
+			    !READ_ONCE(dsi->p26_shutdown_rails_off)) {
+				unsigned long flags;
+
+				spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+				dsi->te_probe_done = false;
+				spin_unlock_irqrestore(&dsi->vsync_pll_lock,
+						       flags);
+			}
+
+			if (stopped_trig &&
+			    dsi->clk_refcnt > 0 &&
+			    READ_ONCE(dsi->dsi_reg_accessible) &&
+			    READ_ONCE(dsi->output_en) &&
+			    !READ_ONCE(dsi->p26_shutdown_rails_off)) {
+				mtk_crtc_start_trig_loop(crtc);
+			} else if ((stopped_trig || stopped_cfg) &&
+				   mtk_crtc->gce_obj.client[CLIENT_CFG]) {
+				struct cmdq_pkt *handle;
+
+				mtk_crtc_pkt_create(&handle,
+					&mtk_crtc->base,
+					mtk_crtc->gce_obj.client[CLIENT_CFG]);
+				if (!IS_ERR_OR_NULL(handle)) {
+					cmdq_pkt_clear_event(handle,
+						mtk_crtc->gce_obj.event[EVENT_STREAM_DIRTY]);
+					cmdq_pkt_set_event(handle,
+						mtk_crtc->gce_obj.event[EVENT_STREAM_EOF]);
+					cmdq_pkt_set_event(handle,
+						mtk_crtc->gce_obj.event[EVENT_ESD_EOF]);
+					cmdq_pkt_set_event(handle,
+						mtk_crtc->gce_obj.event[EVENT_CABC_EOF]);
+					cmdq_pkt_flush(handle);
+					cmdq_pkt_destroy(handle);
+				}
+			}
 		} else
 			DDPINFO("dsi is initialized\n");
 		return;
 	}
+
+	dsi->p26_ddic_dead = false;
 	//when esd recovery, slave dsi get parameter are different from master dsi
 	/* if (dsi->slave_dsi) {
 		ret = mtk_preconfig_dsi_enable(dsi->slave_dsi);
@@ -5293,7 +5561,9 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi,
 	}
 	*/
 
-	if (!dsi->is_slave && dsi->ddp_comp.id == DDP_COMPONENT_DSI0 &&
+	if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL &&
+	    !dsi->is_slave && !dsi->slave_dsi &&
+	    dsi->ddp_comp.id == DDP_COMPONENT_DSI0 &&
 	    mtk_dsi_is_cmd_mode(&dsi->ddp_comp) &&
 	    READ_ONCE(dsi->p26_rails_unpowered)) {
 		if (READ_ONCE(dsi->p26_shutdown_rails_off) ||
@@ -5307,6 +5577,9 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi,
 		ret = mtk_preconfig_dsi_enable(dsi);
 		if (ret < 0) {
 			dev_err(dsi->dev, "config dsi fail: %d", ret);
+			if (is_p26_cmd_dsi || was_clk_dropped ||
+			    slave_was_clk_dropped)
+				goto err_dsi_power_off;
 			return;
 		}
 	}
@@ -5316,7 +5589,8 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi,
 		if (!recovered_in_prepare &&
 		    ((!dsi->doze_enabled && !dsi->pending_switch) || force_lcm_update)
 			&& drm_panel_prepare(dsi->panel)) {
-			if (!dsi->is_slave &&
+			if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL &&
+			    !dsi->is_slave && !dsi->slave_dsi &&
 			    dsi->ddp_comp.id == DDP_COMPONENT_DSI0 &&
 			    mtk_dsi_is_cmd_mode(&dsi->ddp_comp) &&
 			    !new_doze_state && dsi->ext && dsi->ext->funcs &&
@@ -5331,6 +5605,9 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi,
 				}
 			} else {
 				DDPPR_ERR("failed to prepare the panel\n");
+				if (is_p26_cmd_dsi || was_clk_dropped ||
+				    slave_was_clk_dropped)
+					goto err_dsi_power_off;
 				return;
 			}
 		}
@@ -5375,17 +5652,27 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi,
 	if (dsi->slave_dsi)
 		mtk_dsi_dual_enable(dsi->slave_dsi, true);
 
-	if (!dsi->is_slave && dsi->ddp_comp.id == DDP_COMPONENT_DSI0 &&
-	    mtk_dsi_is_cmd_mode(&dsi->ddp_comp) && !new_doze_state) {
+	if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL &&
+	    !dsi->is_slave && !dsi->slave_dsi &&
+	    dsi->ddp_comp.id == DDP_COMPONENT_DSI0 &&
+	    mtk_dsi_is_cmd_mode(&dsi->ddp_comp) && !new_doze_state &&
+	    system_state == SYSTEM_RUNNING &&
+	    !READ_ONCE(dsi->p26_shutdown_rails_off) &&
+	    dsi->ext && dsi->ext->funcs && dsi->ext->funcs->cold_recover) {
 		dsi->p26_coldboot_dcs_done = true;
 		if (!recovered_in_prepare &&
 		    !mtk_dsi_p26_lp_dcs_sync(dsi, false, true)) {
 			int rec_ret = mtk_dsi_p26_cold_recover(
 				dsi, "wake_dcs_dead");
 
-			if (rec_ret < 0 && rec_ret != -EOPNOTSUPP &&
-			    rec_ret != -EBUSY)
-				goto err_dsi_power_off;
+			if (rec_ret == -EBUSY)
+				dsi->p26_coldboot_dcs_done = false;
+			if (rec_ret < 0 && rec_ret != -EOPNOTSUPP) {
+				if (dsi->clk_refcnt == 0 ||
+				    !READ_ONCE(dsi->dsi_reg_accessible))
+					goto err_dsi_power_off;
+				dsi->p26_ddic_dead = true;
+			}
 		}
 	}
 
@@ -5397,11 +5684,14 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi,
 	 */
 	if (is_bdg_supported()) {
 		if (mtk_dsi_is_cmd_mode(&dsi->ddp_comp))
-			mtk_dsi_mask(dsi, DSI_TXRX_CTRL, EXT_TE_EN, EXT_TE_EN);
+			mtk_dsi_mask(dsi, DSI_TXRX_CTRL, EXT_TE_EN,
+				     dsi->p26_ddic_dead ? 0 : EXT_TE_EN);
 	} else {
 		if (mtk_dsi_is_cmd_mode(&dsi->ddp_comp))
-			mtk_dsi_mask(dsi, DSI_TXRX_CTRL, (EXT_TE_EN | HSTX_CKLP_EN),
-						(EXT_TE_EN | HSTX_CKLP_EN));
+			mtk_dsi_mask(dsi, DSI_TXRX_CTRL,
+				     (EXT_TE_EN | HSTX_CKLP_EN),
+				     dsi->p26_ddic_dead ? HSTX_CKLP_EN :
+				     (EXT_TE_EN | HSTX_CKLP_EN));
 	}
 
 	mtk_dsi_set_mode(dsi);
@@ -5438,7 +5728,8 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi,
 		mtk_dsi_start(dsi);
 
 	if (dsi->panel) {
-		if (!dsi->pending_switch && drm_panel_enable(dsi->panel)) {
+		if (!dsi->pending_switch && !dsi->p26_ddic_dead &&
+		    drm_panel_enable(dsi->panel)) {
 			DDPPR_ERR("failed to enable the panel\n");
 			goto err_dsi_power_off;
 		}
@@ -5459,9 +5750,32 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi,
 	if (mtk_dsi_is_cmd_mode(&dsi->ddp_comp) && dsi->ext && dsi->ext->is_connected == -1)
 		check_panel_connection(crtc, dsi);
 
+	if (was_clk_dropped && mtk_crtc && mtk_crtc->enabled &&
+	    dsi->clk_refcnt == 1)
+		mtk_dsi_poweron(dsi);
+	if (slave_was_clk_dropped && mtk_crtc && mtk_crtc->enabled &&
+	    dsi->slave_dsi && dsi->slave_dsi->clk_refcnt == 1)
+		mtk_dsi_poweron(dsi->slave_dsi);
+
 	dsi->pending_switch = false;
-	dsi->output_en = true;
+	WRITE_ONCE(dsi->output_en, true);
 	dsi->doze_enabled = new_doze_state;
+
+	if ((was_clk_dropped || slave_was_clk_dropped || is_p26_cmd_dsi) &&
+	    mtk_crtc && mtk_crtc->enabled &&
+	    crtc && crtc->state && crtc->state->active &&
+	    !(!force_lcm_update && mtk_state->doze_changed &&
+	      !drm_atomic_crtc_needs_modeset(crtc->state) &&
+	      ext && ext->funcs && ext->funcs->doze_get_mode_flags) &&
+	    mtk_crtc_with_trigger_loop(crtc) &&
+	    IS_ERR_OR_NULL(mtk_crtc->trig_loop_cmdq_handle) &&
+	    dsi->clk_refcnt > 0 && READ_ONCE(dsi->dsi_reg_accessible) &&
+	    !READ_ONCE(dsi->p26_shutdown_rails_off)) {
+		mtk_crtc_start_trig_loop(crtc);
+		if (!force_lcm_update &&
+		    !drm_atomic_crtc_needs_modeset(crtc->state))
+			mtk_crtc_hw_block_ready(crtc);
+	}
 
 	if (!dsi->is_slave && dsi->ddp_comp.id == DDP_COMPONENT_DSI0 &&
 	    mtk_dsi_is_cmd_mode(&dsi->ddp_comp) && dsi->ext &&
@@ -5473,7 +5787,59 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi,
 	return;
 
 err_dsi_power_off:
-	if (dsi->clk_refcnt > 0) {
+	if (is_p26_cmd_dsi || was_clk_dropped || slave_was_clk_dropped) {
+		if (mtk_crtc && mtk_crtc->enabled) {
+			if (mtk_crtc_with_trigger_loop(&mtk_crtc->base) &&
+			    !IS_ERR_OR_NULL(mtk_crtc->trig_loop_cmdq_handle))
+				mtk_crtc_stop_trig_loop(&mtk_crtc->base);
+			if (mtk_crtc_is_frame_trigger_mode(&mtk_crtc->base) &&
+			    mtk_crtc->gce_obj.client[CLIENT_CFG]) {
+				struct cmdq_pkt *handle;
+
+				mtk_crtc_pkt_create(&handle, &mtk_crtc->base,
+					mtk_crtc->gce_obj.client[CLIENT_CFG]);
+				if (!IS_ERR_OR_NULL(handle)) {
+					cmdq_pkt_clear_event(handle,
+						mtk_crtc->gce_obj.event[EVENT_STREAM_DIRTY]);
+					cmdq_pkt_set_event(handle,
+						mtk_crtc->gce_obj.event[EVENT_STREAM_EOF]);
+					cmdq_pkt_set_event(handle,
+						mtk_crtc->gce_obj.event[EVENT_ESD_EOF]);
+					cmdq_pkt_set_event(handle,
+						mtk_crtc->gce_obj.event[EVENT_CABC_EOF]);
+					cmdq_pkt_flush(handle);
+					cmdq_pkt_destroy(handle);
+				}
+			}
+		}
+		if (dsi->slave_dsi && dsi->slave_dsi->clk_refcnt > 0) {
+			if (READ_ONCE(dsi->slave_dsi->dsi_reg_accessible))
+				mtk_dsi_stop(dsi->slave_dsi);
+			while (dsi->slave_dsi->clk_refcnt > 0) {
+				int prev_cnt = dsi->slave_dsi->clk_refcnt;
+
+				mtk_dsi_poweroff(dsi->slave_dsi);
+				if (dsi->slave_dsi->clk_refcnt == prev_cnt)
+					break;
+			}
+		}
+		if (dsi->clk_refcnt > 0) {
+			if (READ_ONCE(dsi->dsi_reg_accessible))
+				mtk_dsi_stop(dsi);
+			while (dsi->clk_refcnt > 0) {
+				int prev_cnt = dsi->clk_refcnt;
+
+				mtk_dsi_poweroff(dsi);
+				if (dsi->clk_refcnt == prev_cnt)
+					break;
+			}
+		}
+		WRITE_ONCE(dsi->output_en, false);
+		WRITE_ONCE(dsi->p26_recovery_clk_dropped, true);
+		if (dsi->slave_dsi)
+			WRITE_ONCE(dsi->slave_dsi->p26_recovery_clk_dropped,
+				   true);
+	} else if (dsi->clk_refcnt > 0) {
 		if (READ_ONCE(dsi->dsi_reg_accessible))
 			mtk_dsi_stop(dsi);
 		mtk_dsi_poweroff(dsi);
@@ -5611,14 +5977,24 @@ static void mtk_output_dsi_disable(struct mtk_dsi *dsi, struct cmdq_pkt *cmdq_ha
 	}
 
 	if (dsi->slave_dsi) {
+		bool slave_hw_active =
+			disp_helper_get_stage() != DISP_HELPER_STAGE_NORMAL ||
+			(dsi->slave_dsi->clk_refcnt > 0 &&
+			 READ_ONCE(dsi->slave_dsi->dsi_reg_accessible));
+
 		/* set DSI into ULPS mode */
-		mtk_dsi_reset_engine(dsi->slave_dsi);
-		mtk_dsi_enter_ulps(dsi->slave_dsi);
-		mtk_dsi_disable(dsi->slave_dsi);
-		mtk_dsi_stop(dsi->slave_dsi);
-		mtk_dsi_poweroff(dsi->slave_dsi);
+		if (slave_hw_active) {
+			mtk_dsi_reset_engine(dsi->slave_dsi);
+			mtk_dsi_enter_ulps(dsi->slave_dsi);
+			mtk_dsi_disable(dsi->slave_dsi);
+			mtk_dsi_stop(dsi->slave_dsi);
+			mtk_dsi_poweroff(dsi->slave_dsi);
+		} else if (dsi->slave_dsi->clk_refcnt > 0) {
+			mtk_dsi_poweroff(dsi->slave_dsi);
+		}
 	}
-	dsi->output_en = false;
+	WRITE_ONCE(dsi->output_en, false);
+	dsi->p26_ddic_dead = false;
 	dsi->doze_enabled = new_doze_state;
 	{
 		unsigned long flags;
@@ -6357,6 +6733,12 @@ int mtk_dsi_dump(struct mtk_ddp_comp *comp)
 	void __iomem *baddr = comp->regs;
 	unsigned int reg_val;
 
+	if (mtk_dsi_clks_dropped(dsi)) {
+		DDPDUMP("== %s REGS:0x%llx (clks dropped, skipped) ==\n",
+			mtk_dump_comp_str(comp), comp->regs_pa);
+		return 0;
+	}
+
 	if (DISP_REG_GET_FIELD(MODE_FLD_REG_MODE_CON,
 				   baddr + DSI_MODE_CTRL)) {
 		/* VDO mode */
@@ -6583,6 +6965,11 @@ int mtk_dsi_analysis(struct mtk_ddp_comp *comp)
 
 	DDPDUMP("== %s ANALYSIS:0x%llx ==\n", mtk_dump_comp_str(comp), comp->regs_pa);
 
+	if (mtk_dsi_clks_dropped(dsi)) {
+		DDPDUMP("clks dropped, register read skipped\n");
+		return 0;
+	}
+
 #ifndef CONFIG_FPGA_EARLY_PORTING
 	DDPDUMP("MIPITX Clock:%d\n",
 		mtk_mipi_tx_pll_get_rate(dsi->phy));
@@ -6650,6 +7037,11 @@ int mtk_dsi_analysis(struct mtk_ddp_comp *comp)
 static void mtk_dsi_ddp_prepare(struct mtk_ddp_comp *comp)
 {
 	struct mtk_dsi *dsi = container_of(comp, struct mtk_dsi, ddp_comp);
+
+	if (comp->mtk_crtc && comp->mtk_crtc->enabled &&
+	    !READ_ONCE(dsi->output_en) &&
+	    READ_ONCE(dsi->p26_recovery_clk_dropped) && dsi->clk_refcnt == 0)
+		return;
 
 	mtk_dsi_poweron(dsi);
 
@@ -6881,6 +7273,9 @@ static int mtk_dsi_is_busy(struct mtk_ddp_comp *comp)
 	int ret, tmp;
 	struct mtk_dsi *dsi = container_of(comp, struct mtk_dsi, ddp_comp);
 
+	if (mtk_dsi_clks_dropped(dsi))
+		return 0;
+
 	tmp = readl(dsi->regs + DSI_INTSTA);
 	ret = (tmp & DSI_BUSY) ? 1 : 0;
 
@@ -6970,17 +7365,18 @@ int mtk_dsi_porch_setting(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 /* TODO: refactor to remove duplicate code */
 static void mtk_dsi_enter_idle(struct mtk_dsi *dsi)
 {
-	struct mtk_drm_crtc *mtk_crtc = dsi->encoder.crtc ?
-		to_mtk_crtc(dsi->encoder.crtc) : NULL;
+	struct mtk_dsi *master = dsi->is_slave ? dsi->master_dsi : dsi;
+	struct mtk_drm_crtc *mtk_crtc = (master && master->encoder.crtc) ?
+		to_mtk_crtc(master->encoder.crtc) : NULL;
 	unsigned long flags;
 
 	/*
-	 * If mtk_output_dsi_enable() aborted via err_dsi_power_off (leaving
-	 * mtk_crtc->enabled=true, dsi->output_en=false, clk_refcnt=1 held by
-	 * CRTC only), skip DSI idle poweroff so CRTC's single clk_refcnt stays
-	 * balanced across idle/blank (preserving AOD !mtk_crtc->enabled calls).
+	 * If mtk_output_dsi_enable() or timing_change aborted (leaving
+	 * mtk_crtc->enabled=true, master->output_en=false), skip DSI idle
+	 * poweroff for both master and slave so clk_refcnt stays balanced
+	 * across idle/blank (preserving AOD !mtk_crtc->enabled calls).
 	 */
-	if (mtk_crtc && mtk_crtc->enabled && !dsi->output_en)
+	if (mtk_crtc && mtk_crtc->enabled && !READ_ONCE(master->output_en))
 		return;
 
 	if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL &&
@@ -7005,11 +7401,14 @@ static void mtk_dsi_enter_idle(struct mtk_dsi *dsi)
 
 static void mtk_dsi_leave_idle(struct mtk_dsi *dsi)
 {
-	struct mtk_drm_crtc *mtk_crtc = dsi->encoder.crtc ?
-		to_mtk_crtc(dsi->encoder.crtc) : NULL;
+	struct mtk_dsi *master = dsi->is_slave ? dsi->master_dsi : dsi;
+	struct mtk_drm_crtc *mtk_crtc = (master && master->encoder.crtc) ?
+		to_mtk_crtc(master->encoder.crtc) : NULL;
+	bool enable_panel_after_recover = false;
+	bool had_trig_before_recover = false;
 	int ret;
 
-	if (mtk_crtc && mtk_crtc->enabled && !dsi->output_en)
+	if (mtk_crtc && mtk_crtc->enabled && !READ_ONCE(master->output_en))
 		return;
 
 	ret = mtk_dsi_poweron(dsi);
@@ -7032,23 +7431,63 @@ static void mtk_dsi_leave_idle(struct mtk_dsi *dsi)
 
 	mtk_dsi_exit_ulps(dsi);
 
-	if (!dsi->is_slave && dsi->ddp_comp.id == DDP_COMPONENT_DSI0 &&
-	    mtk_dsi_is_cmd_mode(&dsi->ddp_comp)) {
+	if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL &&
+	    !dsi->is_slave && !dsi->slave_dsi &&
+	    dsi->ddp_comp.id == DDP_COMPONENT_DSI0 &&
+	    mtk_dsi_is_cmd_mode(&dsi->ddp_comp) &&
+	    mtk_crtc && mtk_crtc->enabled &&
+	    !dsi->doze_enabled &&
+	    (!dsi->encoder.crtc || !dsi->encoder.crtc->state ||
+	     !mtk_dsi_doze_state(dsi)) &&
+	    dsi->ext && dsi->ext->funcs &&
+	    dsi->ext->funcs->cold_recover) {
 		if (!dsi->p26_coldboot_dcs_done &&
-		    system_state == SYSTEM_RUNNING) {
+		    system_state == SYSTEM_RUNNING &&
+		    !READ_ONCE(dsi->p26_shutdown_rails_off)) {
 			unsigned long flags;
+			int rec_ret = 0;
+			bool need_te_reprobe = true;
+			bool was_dead = dsi->p26_ddic_dead;
 
 			dsi->p26_coldboot_dcs_done = true;
 			if (!mtk_dsi_p26_lp_dcs_sync(dsi, true, true)) {
-				mtk_dsi_p26_cold_recover(dsi, "boot_dcs_dead");
-				if (dsi->clk_refcnt == 0)
+				had_trig_before_recover =
+					mtk_crtc_with_trigger_loop(&mtk_crtc->base) &&
+					!IS_ERR_OR_NULL(mtk_crtc->trig_loop_cmdq_handle);
+				rec_ret = mtk_dsi_p26_cold_recover(
+					dsi, "boot_dcs_dead");
+
+				if (rec_ret == -EBUSY)
+					dsi->p26_coldboot_dcs_done = false;
+				if (dsi->clk_refcnt == 0 ||
+				    !READ_ONCE(dsi->dsi_reg_accessible))
 					return;
+				if (rec_ret == 0) {
+					dsi->p26_ddic_dead = false;
+					need_te_reprobe = false;
+					if (was_dead)
+						enable_panel_after_recover = true;
+				} else if (rec_ret < 0 &&
+					   rec_ret != -EOPNOTSUPP) {
+					dsi->p26_ddic_dead = true;
+					if (rec_ret == -ESHUTDOWN ||
+					    system_state != SYSTEM_RUNNING)
+						need_te_reprobe = false;
+				}
+			} else {
+				dsi->p26_ddic_dead = false;
+				if (was_dead)
+					enable_panel_after_recover = true;
 			}
-			spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
-			dsi->te_probe_done = false;
-			spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+			if (need_te_reprobe) {
+				spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+				dsi->te_probe_done = false;
+				spin_unlock_irqrestore(&dsi->vsync_pll_lock,
+						       flags);
+			}
 		} else if (READ_ONCE(dsi->dcs45_valid) &&
-			   system_state == SYSTEM_RUNNING) {
+			   system_state == SYSTEM_RUNNING &&
+			   !READ_ONCE(dsi->p26_shutdown_rails_off)) {
 			mtk_dsi_p26_lp_dcs_sync(dsi, false, false);
 		}
 	}
@@ -7066,15 +7505,26 @@ static void mtk_dsi_leave_idle(struct mtk_dsi *dsi)
 	 */
 	if (is_bdg_supported()) {
 		if (mtk_dsi_is_cmd_mode(&dsi->ddp_comp))
-			mtk_dsi_mask(dsi, DSI_TXRX_CTRL, EXT_TE_EN, EXT_TE_EN);
+			mtk_dsi_mask(dsi, DSI_TXRX_CTRL, EXT_TE_EN,
+				     dsi->p26_ddic_dead ? 0 : EXT_TE_EN);
 	} else {
 		if (mtk_dsi_is_cmd_mode(&dsi->ddp_comp))
-			mtk_dsi_mask(dsi, DSI_TXRX_CTRL, (EXT_TE_EN | HSTX_CKLP_EN),
-						(EXT_TE_EN | HSTX_CKLP_EN));
+			mtk_dsi_mask(dsi, DSI_TXRX_CTRL,
+				     (EXT_TE_EN | HSTX_CKLP_EN),
+				     dsi->p26_ddic_dead ? HSTX_CKLP_EN :
+				     (EXT_TE_EN | HSTX_CKLP_EN));
 	}
 
 	mtk_dsi_set_mode(dsi);
 	mtk_dsi_clk_hs_mode(dsi, 1);
+	if (enable_panel_after_recover && !dsi->pending_switch && dsi->panel)
+		drm_panel_enable(dsi->panel);
+	if (had_trig_before_recover && mtk_crtc && mtk_crtc->enabled &&
+	    mtk_crtc_with_trigger_loop(&mtk_crtc->base) &&
+	    IS_ERR_OR_NULL(mtk_crtc->trig_loop_cmdq_handle) &&
+	    dsi->clk_refcnt > 0 && READ_ONCE(dsi->dsi_reg_accessible) &&
+	    !READ_ONCE(dsi->p26_shutdown_rails_off))
+		mtk_crtc_start_trig_loop(&mtk_crtc->base);
 }
 
 void mtk_dsi_shutdown_panel_rails(struct mtk_ddp_comp *comp)
@@ -7127,7 +7577,7 @@ void mtk_dsi_shutdown_panel_rails(struct mtk_ddp_comp *comp)
 		if (dsi->clk_refcnt > 0 &&
 		    READ_ONCE(dsi->dsi_reg_accessible))
 			drm_panel_unprepare(dsi->panel);
-		dsi->output_en = false;
+		WRITE_ONCE(dsi->output_en, false);
 	}
 	if (dsi->clk_refcnt > 0) {
 		if (READ_ONCE(dsi->dsi_reg_accessible)) {
@@ -7136,8 +7586,15 @@ void mtk_dsi_shutdown_panel_rails(struct mtk_ddp_comp *comp)
 			mtk_dsi_disable(dsi);
 			mtk_dsi_stop(dsi);
 		}
-		while (dsi->clk_refcnt > 0)
-			mtk_dsi_poweroff(dsi);
+		if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL) {
+			while (dsi->clk_refcnt > 0) {
+				int prev_cnt = dsi->clk_refcnt;
+
+				mtk_dsi_poweroff(dsi);
+				if (dsi->clk_refcnt == prev_cnt)
+					break;
+			}
+		}
 	}
 
 	/*
@@ -9624,6 +10081,11 @@ static void mtk_dsi_cmd_timing_change(struct mtk_dsi *dsi,
 	if (!dsi)
 		return;
 
+	if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL &&
+	    (!READ_ONCE(dsi->output_en) || dsi->clk_refcnt <= 0 ||
+	     !READ_ONCE(dsi->dsi_reg_accessible)))
+		return;
+
 	/* use no mipi clk change solution */
 	if (!mtk_crtc || !mtk_crtc->base.dev) {
 		DDPPR_ERR("%s invalid mtk_crtc %x\n", __func__, mtk_crtc);
@@ -9687,8 +10149,13 @@ static void mtk_dsi_cmd_timing_change(struct mtk_dsi *dsi,
 
 	/* Power off DSI */
 	clk_cnt  = dsi->clk_refcnt;
-	while (dsi->clk_refcnt != 1)
+	while (dsi->clk_refcnt > 1) {
+		int prev_cnt = dsi->clk_refcnt;
+
 		mtk_dsi_ddp_unprepare(&dsi->ddp_comp);
+		if (dsi->clk_refcnt == prev_cnt)
+			break;
+	}
 	mtk_dsi_enter_idle(dsi);
 	if (dsi->slave_dsi)
 		mtk_dsi_enter_idle(dsi->slave_dsi);
@@ -9707,10 +10174,65 @@ static void mtk_dsi_cmd_timing_change(struct mtk_dsi *dsi,
 
 	/* Power on DSI */
 	mtk_dsi_leave_idle(dsi);
-	if (dsi->slave_dsi)
+	if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL &&
+	    (dsi->clk_refcnt <= 0 || !READ_ONCE(dsi->dsi_reg_accessible))) {
+		WRITE_ONCE(dsi->output_en, false);
+		WRITE_ONCE(dsi->p26_recovery_clk_dropped, true);
+		if (dsi->slave_dsi)
+			WRITE_ONCE(dsi->slave_dsi->p26_recovery_clk_dropped,
+				   true);
+		if (mtk_crtc_with_trigger_loop(&mtk_crtc->base))
+			mtk_crtc_stop_trig_loop(&mtk_crtc->base);
+		if (!(mtk_crtc->mode_change_index & MODE_DSI_RES) &&
+		    mtk_crtc->gce_obj.client[CLIENT_CFG]) {
+			mtk_crtc_pkt_create(&cmdq_handle2, &mtk_crtc->base,
+				mtk_crtc->gce_obj.client[CLIENT_CFG]);
+			if (!IS_ERR_OR_NULL(cmdq_handle2)) {
+				cmdq_pkt_set_event(cmdq_handle2,
+					mtk_crtc->gce_obj.event[EVENT_CABC_EOF]);
+				cmdq_pkt_set_event(cmdq_handle2,
+					mtk_crtc->gce_obj.event[EVENT_STREAM_EOF]);
+				cmdq_pkt_flush(cmdq_handle2);
+				cmdq_pkt_destroy(cmdq_handle2);
+			}
+		}
+		return;
+	}
+	if (dsi->slave_dsi) {
 		mtk_dsi_leave_idle(dsi->slave_dsi);
-	while (dsi->clk_refcnt != clk_cnt)
+		if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL &&
+		    (dsi->slave_dsi->clk_refcnt <= 0 ||
+		     !READ_ONCE(dsi->slave_dsi->dsi_reg_accessible))) {
+			mtk_dsi_enter_idle(dsi);
+			WRITE_ONCE(dsi->output_en, false);
+			WRITE_ONCE(dsi->p26_recovery_clk_dropped, true);
+			WRITE_ONCE(dsi->slave_dsi->p26_recovery_clk_dropped,
+				   true);
+			if (mtk_crtc_with_trigger_loop(&mtk_crtc->base))
+				mtk_crtc_stop_trig_loop(&mtk_crtc->base);
+			if (!(mtk_crtc->mode_change_index & MODE_DSI_RES) &&
+			    mtk_crtc->gce_obj.client[CLIENT_CFG]) {
+				mtk_crtc_pkt_create(&cmdq_handle2, &mtk_crtc->base,
+					mtk_crtc->gce_obj.client[CLIENT_CFG]);
+				if (!IS_ERR_OR_NULL(cmdq_handle2)) {
+					cmdq_pkt_set_event(cmdq_handle2,
+						mtk_crtc->gce_obj.event[EVENT_CABC_EOF]);
+					cmdq_pkt_set_event(cmdq_handle2,
+						mtk_crtc->gce_obj.event[EVENT_STREAM_EOF]);
+					cmdq_pkt_flush(cmdq_handle2);
+					cmdq_pkt_destroy(cmdq_handle2);
+				}
+			}
+			return;
+		}
+	}
+	while (dsi->clk_refcnt < (int)clk_cnt) {
+		int prev_cnt = dsi->clk_refcnt;
+
 		mtk_dsi_ddp_prepare(&dsi->ddp_comp);
+		if (dsi->clk_refcnt == prev_cnt)
+			break;
+	}
 
 	mtk_dsi_set_mode(dsi);
 	mtk_dsi_clk_hs_mode(dsi, 1);
@@ -10310,13 +10832,19 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 		mtk_dsi_stop_vdo_mode(dsi, handle);
 		break;
 	case ESD_CHECK_READ:
+		if (mtk_dsi_clks_dropped(dsi))
+			break;
 		mtk_dsi_esd_read(comp, handle, params);
 		break;
 	case ESD_CHECK_CMP:
+		if (mtk_dsi_clks_dropped(dsi))
+			return -1;
 		return mtk_dsi_esd_cmp(comp, handle, params);
 	case CONNECTOR_READ_EPILOG:
+		if (mtk_dsi_clks_dropped(dsi))
+			break;
 		mtk_dsi_clear_rxrd_irq(dsi);
-		if (dsi->slave_dsi)
+		if (dsi->slave_dsi && !mtk_dsi_clks_dropped(dsi->slave_dsi))
 			mtk_dsi_clear_rxrd_irq(dsi->slave_dsi);
 		break;
 	case REQ_ESD_EINT_COMPAT:
@@ -10354,8 +10882,9 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 			mtk_dsi_enter_idle(dsi->slave_dsi);
 		break;
 	case CONNECTOR_RESET:
-		mtk_dsi_reset_engine(dsi);
-		if (dsi->slave_dsi)
+		if (!mtk_dsi_clks_dropped(dsi))
+			mtk_dsi_reset_engine(dsi);
+		if (dsi->slave_dsi && !mtk_dsi_clks_dropped(dsi->slave_dsi))
 			mtk_dsi_reset_engine(dsi->slave_dsi);
 		break;
 	case CONNECTOR_IS_ENABLE:
@@ -10545,6 +11074,9 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 		unsigned int inten = 0;
 		int index = 0;
 
+		if (mtk_dsi_clks_dropped(dsi))
+			break;
+
 		if (!handle) {
 			DDPPR_ERR("GCE handle is NULL\n");
 			return 0;
@@ -10591,6 +11123,9 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 	{
 		unsigned int inten = 0;
 		int index = 0;
+
+		if (mtk_dsi_clks_dropped(dsi))
+			break;
 
 		if (!handle) {
 			DDPPR_ERR("GCE handle is NULL\n");
@@ -10645,12 +11180,15 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 		CRTC_MMP_MARK(index, dsi_underrun_irq, *en, 0);
 
 		spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
-		if (*en)
-			reg = readl_relaxed(comp->regs + DSI_INTEN) | BUFFER_UNDERRUN_INT_FLAG;
-		else
-			reg = readl_relaxed(comp->regs + DSI_INTEN) & ~BUFFER_UNDERRUN_INT_FLAG;
+		if (disp_helper_get_stage() != DISP_HELPER_STAGE_NORMAL ||
+		    dsi->dsi_reg_accessible) {
+			if (*en)
+				reg = readl_relaxed(comp->regs + DSI_INTEN) | BUFFER_UNDERRUN_INT_FLAG;
+			else
+				reg = readl_relaxed(comp->regs + DSI_INTEN) & ~BUFFER_UNDERRUN_INT_FLAG;
 
-		writel_relaxed(reg, comp->regs + DSI_INTEN);
+			writel_relaxed(reg, comp->regs + DSI_INTEN);
+		}
 		spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
 	}
 		break;
@@ -10670,6 +11208,9 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 		struct mtk_dsi *dsi =
 			container_of(comp, struct mtk_dsi, ddp_comp);
 
+		if (mtk_dsi_clks_dropped(dsi))
+			break;
+
 		panel_ext = mtk_dsi_get_panel_ext(comp);
 		if (panel_ext && panel_ext->funcs &&
 			panel_ext->funcs->send_ddic_cmd_pack)
@@ -10682,6 +11223,8 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 		struct mtk_dsi *dsi =
 			container_of(comp, struct mtk_dsi, ddp_comp);
 
+		if (mtk_dsi_clks_dropped(dsi))
+			break;
 
 		panel_ext = mtk_dsi_get_panel_ext(comp);
 		if (panel_ext && panel_ext->funcs
@@ -10695,6 +11238,9 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 	{
 		struct mtk_dsi *dsi =
 			container_of(comp, struct mtk_dsi, ddp_comp);
+
+		if (mtk_dsi_clks_dropped(dsi))
+			break;
 
 		panel_ext = mtk_dsi_get_panel_ext(comp);
 		if (panel_ext && panel_ext->funcs
@@ -10710,6 +11256,8 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 		struct mtk_dsi *dsi =
 			container_of(comp, struct mtk_dsi, ddp_comp);
 
+		if (mtk_dsi_clks_dropped(dsi))
+			break;
 
 		panel_ext = mtk_dsi_get_panel_ext(comp);
 		if (panel_ext && panel_ext->funcs
@@ -10721,6 +11269,9 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 		break;
 	case DSI_HBM_SET:
 	{
+		if (mtk_dsi_clks_dropped(dsi))
+			break;
+
 		panel_ext = mtk_dsi_get_panel_ext(comp);
 		if (!(panel_ext && panel_ext->funcs &&
 		      panel_ext->funcs->hbm_set_cmdq))
@@ -10937,6 +11488,9 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 		struct mtk_ddic_dsi_msg *cmd_msg =
 			(struct mtk_ddic_dsi_msg *)params;
 
+		if (mtk_dsi_clks_dropped(dsi))
+			return -EIO;
+
 		return mtk_mipi_dsi_write_gce(dsi, handle, crtc, cmd_msg);
 	}
 		break;
@@ -10946,12 +11500,18 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 		struct mtk_ddic_dsi_msg *cmd_msg =
 			(struct mtk_ddic_dsi_msg *)params;
 
+		if (mtk_dsi_clks_dropped(dsi))
+			return -EIO;
+
 		return mtk_mipi_dsi_read_gce(dsi, handle, crtc, cmd_msg);
 	}
 		break;
 	case DSI_MSYNC_SWITCH_TE_LEVEL:
 	{
 		unsigned int *fps_level = (unsigned int *)params;
+
+		if (mtk_dsi_clks_dropped(dsi))
+			break;
 
 		if (dsi->ext && dsi->ext->funcs &&
 				dsi->ext->funcs->msync_te_level_switch)
@@ -10964,6 +11524,9 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 	{
 		unsigned int *fps_level = (unsigned int *)params;
 
+		if (mtk_dsi_clks_dropped(dsi))
+			break;
+
 		if (dsi->ext && dsi->ext->funcs &&
 				dsi->ext->funcs->msync_te_level_switch_grp)
 			dsi->ext->funcs->msync_te_level_switch_grp(dsi,
@@ -10975,6 +11538,8 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 	{
 		unsigned int *min_fps = (unsigned int *)params;
 
+		if (mtk_dsi_clks_dropped(dsi))
+			break;
 
 		if (dsi->ext && dsi->ext->funcs &&
 				dsi->ext->funcs->msync_cmd_set_min_fps)
@@ -10988,6 +11553,9 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 	{
 		struct msync_cmd_list *rte_cmdl =
 			(struct msync_cmd_list *)params;
+
+		if (mtk_dsi_clks_dropped(dsi))
+			break;
 
 		mipi_dsi_dcs_write_gce_dyn(dsi, handle,
 				rte_cmdl->para_list, rte_cmdl->cmd_num);
@@ -11011,16 +11579,25 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 	{
 		int *en = (int *)params;
 
+		if (mtk_dsi_clks_dropped(dsi))
+			break;
+
 		mtk_dsi_set_LFR(dsi, comp, handle, *en);
 	}
 		break;
 	case DSI_LFR_UPDATE:
 	{
+		if (mtk_dsi_clks_dropped(dsi))
+			break;
+
 		mtk_dsi_LFR_update(dsi, comp, handle);
 	}
 		break;
 	case DSI_LFR_STATUS_CHECK:
 	{
+		if (mtk_dsi_clks_dropped(dsi))
+			break;
+
 		mtk_dsi_LFR_status_check(dsi);
 	}
 		break;
@@ -11710,7 +12287,7 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 				DDPPR_ERR("%s Failed to enable digital clock: %d\n",
 					__func__, ret);
 		}
-		dsi->output_en = true;
+		WRITE_ONCE(dsi->output_en, true);
 		dsi->clk_refcnt = 1;
 		dsi->dsi_reg_accessible = true;
 		if (dsi->ext && dsi->ext->is_connected == -1)

@@ -3565,7 +3565,6 @@ static void mtk_crtc_disp_mode_switch_begin(struct drm_crtc *crtc,
 					MTK_IO_CMD_RDMA_GOLDEN_SETTING, &cfg);
 		}
 	}
-	mtk_ddp_comp_io_cmd(output_comp, cmdq_handle, DSI_LFR_SET, &en);
 	/* pull up mm clk if dst fps is higher than src fps */
 	if (output_comp && fps_dst >= fps_src &&
 			!mtk_crtc_is_frame_trigger_mode(crtc)) {
@@ -3592,6 +3591,8 @@ static void mtk_crtc_disp_mode_switch_begin(struct drm_crtc *crtc,
 			mtk_crtc_start_trig_loop(crtc);
 		}
 	}
+	if (output_comp)
+		mtk_ddp_comp_io_cmd(output_comp, cmdq_handle, DSI_LFR_SET, &en);
 
 	drm_invoke_fps_chg_callbacks(fps_dst);
 
@@ -4370,11 +4371,14 @@ void mtk_crtc_dc_prim_path_update(struct drm_crtc *crtc)
 	/* support DC with color matrix no more */
 	/* mtk_crtc_dc_config_color_matrix(crtc, cmdq_handle);*/
 	if (mtk_crtc_is_frame_trigger_mode(&mtk_crtc->base)) {
-		if (mtk_crtc_with_trigger_loop(&mtk_crtc->base))
+		if (mtk_crtc_with_trigger_loop(&mtk_crtc->base) &&
+		    !IS_ERR_OR_NULL(mtk_crtc->trig_loop_cmdq_handle))
 			cmdq_pkt_clear_event(cmdq_handle,
 					     mtk_crtc->gce_obj.event[EVENT_STREAM_EOF]);
-		cmdq_pkt_set_event(cmdq_handle,
-				   mtk_crtc->gce_obj.event[EVENT_STREAM_DIRTY]);
+		if (!mtk_crtc_with_trigger_loop(&mtk_crtc->base) ||
+		    !IS_ERR_OR_NULL(mtk_crtc->trig_loop_cmdq_handle))
+			cmdq_pkt_set_event(cmdq_handle,
+					   mtk_crtc->gce_obj.event[EVENT_STREAM_DIRTY]);
 	}
 
 	cb_data->crtc = crtc;
@@ -5030,9 +5034,12 @@ void mtk_crtc_clear_wait_event(struct drm_crtc *crtc)
 	struct cmdq_pkt *cmdq_handle;
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
 
-	if (mtk_crtc_is_frame_trigger_mode(crtc)) {
+	if (mtk_crtc_is_frame_trigger_mode(crtc) &&
+	    mtk_crtc->gce_obj.client[CLIENT_CFG]) {
 		mtk_crtc_pkt_create(&cmdq_handle, crtc,
 			mtk_crtc->gce_obj.client[CLIENT_CFG]);
+		if (IS_ERR_OR_NULL(cmdq_handle))
+			return;
 		cmdq_pkt_set_event(cmdq_handle,
 				   mtk_crtc->gce_obj.event[EVENT_STREAM_EOF]);
 		cmdq_pkt_set_event(cmdq_handle,
@@ -5251,6 +5258,13 @@ void mtk_crtc_start_trig_loop(struct drm_crtc *crtc)
 	if (crtc_id == 2) {
 		DDPPR_ERR("%s:%d invalid crtc:%ld\n",
 			__func__, __LINE__, crtc_id);
+		return;
+	}
+
+	if (mtk_dsi_is_trig_blocked(crtc)) {
+		if (!IS_ERR_OR_NULL(mtk_crtc->trig_loop_cmdq_handle))
+			mtk_crtc_stop_trig_loop(crtc);
+		mtk_crtc_clear_wait_event(crtc);
 		return;
 	}
 
@@ -9355,6 +9369,7 @@ int mtk_crtc_gce_flush(struct drm_crtc *crtc, void *gce_cb,
 	struct cmdq_pkt *handle;
 	struct cmdq_client *client = mtk_crtc->gce_obj.client[CLIENT_CFG];
 	struct mtk_cmdq_cb_data *wb_cb_data;
+	bool skip_dl_trig = false;
 
 	if (mtk_crtc_gec_flush_check(crtc) < 0)	{
 		if (cb_data) {
@@ -9403,8 +9418,13 @@ int mtk_crtc_gce_flush(struct drm_crtc *crtc, void *gce_cb,
 		cmdq_pkt_wait_no_clear(cmdq_handle, gce_event);
 	} else if (mtk_crtc_is_frame_trigger_mode(crtc) &&
 					mtk_crtc_with_trigger_loop(crtc)) {
-		if (mtk_crtc->is_mml && is_from_dal) {
-			/* skip trigger when racing with mml */
+		if ((mtk_crtc->is_mml && is_from_dal) ||
+		    IS_ERR_OR_NULL(mtk_crtc->trig_loop_cmdq_handle)) {
+			/* skip trigger when racing with mml or trig loop stopped */
+			if (IS_ERR_OR_NULL(mtk_crtc->trig_loop_cmdq_handle)) {
+				atomic_set(&mtk_crtc->flush_count, 0);
+				skip_dl_trig = true;
+			}
 		} else {
 			/* DL with trigger loop */
 			cmdq_pkt_clear_event(cmdq_handle,
@@ -9435,7 +9455,7 @@ int mtk_crtc_gce_flush(struct drm_crtc *crtc, void *gce_cb,
 							cmdq_handle);
 #endif
 	} else if (state->prop_val[CRTC_PROP_OUTPUT_ENABLE] &&
-		crtc_index == 0 && !is_from_dal) {
+		crtc_index == 0 && !is_from_dal && !skip_dl_trig) {
 		/* For DL write-back path */
 		cmdq_pkt_clear_event(cmdq_handle, mtk_crtc->gce_obj.event[EVENT_WDMA0_EOF]);
 	}
@@ -9462,7 +9482,8 @@ int mtk_crtc_gce_flush(struct drm_crtc *crtc, void *gce_cb,
 
 		mtk_crtc_pkt_create(&handle, crtc, client);
 		if (!mtk_crtc->sec_on) {
-			cmdq_pkt_wfe(handle, mtk_crtc->gce_obj.event[EVENT_WDMA0_EOF]);
+			if (!skip_dl_trig)
+				cmdq_pkt_wfe(handle, mtk_crtc->gce_obj.event[EVENT_WDMA0_EOF]);
 			_mtk_crtc_wb_addon_module_disconnect(crtc, mtk_crtc->ddp_mode, handle);
 		}
 
@@ -12118,6 +12139,11 @@ static int __mtk_crtc_composition_wb(
 	if (!__crtc_need_composition_wb(crtc))
 		return 0;
 
+	if (mtk_crtc_is_frame_trigger_mode(&mtk_crtc->base) &&
+	    mtk_crtc_with_trigger_loop(&mtk_crtc->base) &&
+	    IS_ERR_OR_NULL(mtk_crtc->trig_loop_cmdq_handle))
+		return 0;
+
 	DDPINFO("%s\n", __func__);
 
 	gce_event = get_path_wait_event(mtk_crtc, (enum CRTC_DDP_PATH) mtk_crtc->ddp_mode);
@@ -12217,11 +12243,14 @@ static void __mtk_crtc_prim_path_switch(struct drm_crtc *crtc,
 				     ddp_mode);
 
 	if (mtk_crtc_is_frame_trigger_mode(&mtk_crtc->base)) {
-		if (mtk_crtc_with_trigger_loop(crtc))
+		if (mtk_crtc_with_trigger_loop(crtc) &&
+		    !IS_ERR_OR_NULL(mtk_crtc->trig_loop_cmdq_handle))
 			cmdq_pkt_clear_event(cmdq_handle,
 					     mtk_crtc->gce_obj.event[EVENT_STREAM_EOF]);
-		cmdq_pkt_set_event(cmdq_handle,
-				   mtk_crtc->gce_obj.event[EVENT_STREAM_DIRTY]);
+		if (!mtk_crtc_with_trigger_loop(crtc) ||
+		    !IS_ERR_OR_NULL(mtk_crtc->trig_loop_cmdq_handle))
+			cmdq_pkt_set_event(cmdq_handle,
+					   mtk_crtc->gce_obj.event[EVENT_STREAM_DIRTY]);
 	}
 
 	cmdq_pkt_flush(cmdq_handle);

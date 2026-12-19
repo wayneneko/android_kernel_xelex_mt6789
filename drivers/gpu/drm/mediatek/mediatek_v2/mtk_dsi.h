@@ -146,6 +146,7 @@ struct mtk_dsi {
 	bool p26_shutdown_rails_off;
 	bool p26_rails_unpowered;
 	bool p26_recovery_clk_dropped;
+	bool p26_ddic_dead;
 	bool dcs45_valid;
 	u8 p26_sync_mode;
 	u8 dcs0e_val;
