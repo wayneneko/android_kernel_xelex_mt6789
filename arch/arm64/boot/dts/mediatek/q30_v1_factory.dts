@@ -137,6 +137,8 @@
 		compatible = "mediatek,q30_panel_general,vdo";
 		reg = <0>;
 		reset-gpios = <&pio 85 0>;
+		pwr1-gpios = <&pio 157 0>;
+		pwr2-gpios = <&pio 158 0>;
 		/* disp_pwm-gpios = <&pio 84 0>; */
 		board_name = "q30_v1";
 		port {

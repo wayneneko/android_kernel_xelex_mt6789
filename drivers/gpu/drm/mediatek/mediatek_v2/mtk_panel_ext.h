@@ -480,6 +480,12 @@ enum mtk_lcm_version {
 	MTK_COMMON_LCM_DRV,
 };
 
+enum mtk_panel_cold_recover_stage {
+	MTK_PANEL_COLD_RECOVER_POWER_CYCLE = 0,
+	MTK_PANEL_COLD_RECOVER_INIT = 1,
+	MTK_PANEL_COLD_RECOVER_ABORT = 2,
+};
+
 struct mtk_panel_funcs {
 	int (*set_backlight_cmdq)(void *dsi_drv, dcs_write_gce cb,
 		void *handle, unsigned int level);
@@ -574,6 +580,9 @@ struct mtk_panel_funcs {
 
 	int (*send_ddic_cmd_pack)(struct drm_panel *panel,
 		void *dsi_drv, dcs_write_gce_pack cb, void *handle);
+	int (*cold_recover)(struct drm_panel *panel,
+			    enum mtk_panel_cold_recover_stage stage);
+	void (*shutdown_rails)(struct drm_panel *panel);
 };
 
 void mtk_panel_init(struct mtk_panel_ctx *ctx);
@@ -589,6 +598,17 @@ int mtk_panel_ext_create(struct device *dev,
 			 struct drm_panel *panel);
 typedef int (*panel_tch_unprepared_rst)(struct drm_panel *panel, int mode);
 
+enum mtk_panel_tch_power_event {
+	MTK_PANEL_TCH_QUIESCE = 0,
+	MTK_PANEL_TCH_SHUTDOWN_QUIESCE = 1,
+	MTK_PANEL_TCH_RAIL_OFF = 2,
+	MTK_PANEL_TCH_RAIL_ON = 3,
+	MTK_PANEL_TCH_PWR_UP = 4,
+};
+
+typedef int (*panel_tch_power_cb)(void *ctx,
+				  enum mtk_panel_tch_power_event event);
+
 #define MTK_PANEL_OEM_RST_LOW		0
 #define MTK_PANEL_OEM_RST_RELEASE_FULL	1
 #define MTK_PANEL_OEM_RST_RELEASE_LPWG	2
@@ -596,6 +616,8 @@ typedef int (*panel_tch_unprepared_rst)(struct drm_panel *panel, int mode);
 int mtk_panel_tch_handle_reg(struct drm_panel *panel);
 int mtk_panel_tch_unprepared_rst_reg(struct drm_panel *panel,
 				     panel_tch_unprepared_rst cb);
+int mtk_panel_tch_power_reg(panel_tch_power_cb cb, void *ctx);
+int mtk_panel_tch_power_notify(enum mtk_panel_tch_power_event event);
 void **mtk_panel_tch_handle_init(void);
 int mtk_panel_tch_rst(struct drm_panel *panel);
 int mtk_panel_tch_oem_reset(int mode);

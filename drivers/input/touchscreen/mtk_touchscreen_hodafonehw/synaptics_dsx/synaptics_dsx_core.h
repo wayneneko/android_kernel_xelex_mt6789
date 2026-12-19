@@ -427,6 +427,11 @@ struct synaptics_rmi4_data {
 	bool oem_lpwg_woke_by_gesture;
 	bool oem_lpwg_fast_commit_ready;
 	bool shutting_down;
+	bool shutdown_quiesced;
+	bool panel_cold_powered_down;
+	bool panel_cold_rail_on;
+	bool panel_cold_pwr_up_deferred;
+	bool panel_power_cb_registered;
 	struct notifier_block reboot_nb;
 	bool reboot_nb_registered;
 	bool f01_doze_valid;

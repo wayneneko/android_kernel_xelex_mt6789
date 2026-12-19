@@ -50,6 +50,7 @@ struct hodafone_lcm {
 	struct drm_panel panel;
 	struct backlight_device *backlight;
 	struct gpio_desc *reset_gpio, *disp_pwm_gpio, *vci_gpio;
+	struct gpio_desc *pwr1_gpio, *pwr2_gpio;
 
 	bool prepared;
 	bool preparing;
@@ -57,6 +58,7 @@ struct hodafone_lcm {
 	bool enabled;
 	bool reset_low;
 	bool lp_gesture_standby;
+	bool rails_powered;
 	
 	char *board_name;
 
@@ -114,6 +116,48 @@ static void lcm_dcs_write(struct hodafone_lcm *ctx, const void *data, size_t len
 		dev_err(ctx->dev, "error %zd writing seq: %ph\n", ret, data);
 		ctx->error = ret;
 	}
+}
+
+static void lcm_power_down_panel_rails_locked(struct hodafone_lcm *ctx)
+{
+	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
+	ctx->reset_low = true;
+	ctx->lp_gesture_standby = false;
+	if (!ctx->pwr1_gpio && !ctx->pwr2_gpio)
+		return;
+
+	/*
+	 * Reverse of LK lcm_init_power() (GPIO 157 -> 60 ms -> GPIO 158 -> 60 ms).
+	 * Caller drops shared touch/panel VDDIO (GPIO 27) immediately afterward
+	 * and then holds all rails at 0V for a 150 ms bulk-capacitor discharge
+	 * window to prevent R63419 brownout latch-up.
+	 */
+	if (ctx->pwr2_gpio) {
+		gpiod_set_value_cansleep(ctx->pwr2_gpio, 0);
+		msleep(20);
+	}
+	if (ctx->pwr1_gpio)
+		gpiod_set_value_cansleep(ctx->pwr1_gpio, 0);
+	ctx->rails_powered = false;
+}
+
+static void lcm_power_up_rails_locked(struct hodafone_lcm *ctx)
+{
+	bool have_rails = ctx->pwr1_gpio || ctx->pwr2_gpio;
+
+	if (!have_rails || ctx->rails_powered)
+		return;
+
+	/* Exact LK lcm_init_power() power-up sequence */
+	if (ctx->pwr1_gpio) {
+		gpiod_set_value_cansleep(ctx->pwr1_gpio, 1);
+		msleep(60);
+	}
+	if (ctx->pwr2_gpio) {
+		gpiod_set_value_cansleep(ctx->pwr2_gpio, 1);
+		msleep(60);
+	}
+	ctx->rails_powered = true;
 }
 
 static void lcm_panel_init(struct hodafone_lcm *ctx, bool skip_hw_reset)
@@ -236,6 +280,12 @@ static int lcm_unprepare(struct drm_panel *panel)
 	ctx->prepared = false;
 	mutex_unlock(&q30_lcm_rst_lock);
 
+	/*
+	 * On shutdown, leave GPIO 27/158/157 discharge to mtk_drm_shutdown() ->
+	 * mtk_dsi_shutdown_panel_rails() right after drm_atomic_helper_shutdown()
+	 * completes phy_power_off(), so rails are never discharged while MIPI
+	 * D-PHY is still driving LP-11 onto R63419.
+	 */
 	return 0;
 }
 
@@ -250,6 +300,21 @@ static int lcm_prepare(struct drm_panel *panel)
 	if (ctx->prepared) {
 		mutex_unlock(&q30_lcm_rst_lock);
 		return 0;
+	}
+	if (system_state != SYSTEM_RUNNING) {
+		mutex_unlock(&q30_lcm_rst_lock);
+		return -ESHUTDOWN;
+	}
+	/*
+	 * mtk_output_dsi_enable() powers DSI D-PHY to LP-11 before calling
+	 * drm_panel_prepare(). If panel rails are currently off, reject here
+	 * so mtk_dsi_p26_cold_recover() powers DSI OFF (LP-00) first and runs
+	 * the exact GPIO 27 -> 157 -> 158 -> DSI LP-11 -> LCM_RST -> TP_RST
+	 * cold bring-up sequence.
+	 */
+	if (!ctx->rails_powered) {
+		mutex_unlock(&q30_lcm_rst_lock);
+		return -EIO;
 	}
 	skip_hw_reset = ctx->lp_gesture_standby && !ctx->reset_low;
 	ctx->lp_gesture_standby = false;
@@ -269,9 +334,12 @@ static int lcm_prepare(struct drm_panel *panel)
 	ret = ctx->error;
 	if (ret < 0) {
 		mutex_lock(&q30_lcm_rst_lock);
+		gpiod_set_value_cansleep(ctx->reset_gpio, 0);
+		ctx->reset_low = true;
+		ctx->lp_gesture_standby = false;
 		ctx->preparing = false;
+		ctx->prepared = false;
 		mutex_unlock(&q30_lcm_rst_lock);
-		lcm_unprepare(panel);
 		return ret;
 	}
 
@@ -374,7 +442,8 @@ static int lcm_tch_unprepared_reset(struct drm_panel *panel, int mode)
 	int ret = 0;
 
 	mutex_lock(&q30_lcm_rst_lock);
-	if (ctx->prepared || ctx->preparing || ctx->unpreparing) {
+	if (ctx->prepared || ctx->preparing || ctx->unpreparing ||
+	    !ctx->rails_powered) {
 		ret = -EBUSY;
 		goto out;
 	}
@@ -427,10 +496,226 @@ static int lcm_setbacklight_cmdq(void *dsi, dcs_write_gce cb,
 	return 0;
 }
 
+static int lcm_cold_recover(struct drm_panel *panel,
+			    enum mtk_panel_cold_recover_stage stage)
+{
+	struct hodafone_lcm *ctx = panel_to_hodafone_lcm(panel);
+	bool have_rails = ctx->pwr1_gpio || ctx->pwr2_gpio;
+	int tch_ret;
+	int ret;
+
+	switch (stage) {
+	case MTK_PANEL_COLD_RECOVER_POWER_CYCLE:
+		if (system_state != SYSTEM_RUNNING)
+			return -ESHUTDOWN;
+
+		dev_warn(ctx->dev,
+			 "%s: cold power-cycling panel+touch rails (pwr1=%d pwr2=%d)\n",
+			 __func__, ctx->pwr1_gpio ? 1 : 0,
+			 ctx->pwr2_gpio ? 1 : 0);
+
+		mutex_lock(&q30_lcm_rst_lock);
+		if (system_state != SYSTEM_RUNNING) {
+			mutex_unlock(&q30_lcm_rst_lock);
+			return -ESHUTDOWN;
+		}
+		ctx->lp_gesture_standby = false;
+		ctx->preparing = true;
+		ctx->error = 0;
+		mutex_unlock(&q30_lcm_rst_lock);
+
+		/*
+		 * 1. Quiesce S3320T (IRQ off, TP_RST=0) outside panel lock
+		 *    while keeping shared GPIO 27 HIGH until panel bias rails
+		 *    (GPIO 158/157) are turned off first. Abort cleanly if
+		 *    touch firmware update is active (-EBUSY).
+		 */
+		tch_ret = mtk_panel_tch_power_notify(MTK_PANEL_TCH_QUIESCE);
+		if (tch_ret == -EBUSY) {
+			dev_warn(ctx->dev,
+				 "%s: touch busy (fw update active), deferring cold recovery\n",
+				 __func__);
+			mutex_lock(&q30_lcm_rst_lock);
+			ctx->preparing = false;
+			mutex_unlock(&q30_lcm_rst_lock);
+			return -EBUSY;
+		}
+
+		/*
+		 * 2. Exact reverse power-down while MT6789 DSI PHY is off
+		 *    (LP-00 / 0V):
+		 *      (a) LCM_RST (85)=0 -> PWR2 (158)=0 (20 ms) -> PWR1 (157)=0
+		 *      (b) Shared VDDIO (27)=0
+		 *      (c) Hold all rails + resets at 0V for 150 ms discharge
+		 */
+		mutex_lock(&q30_lcm_rst_lock);
+		lcm_power_down_panel_rails_locked(ctx);
+		ctx->prepared = false;
+		mutex_unlock(&q30_lcm_rst_lock);
+
+		if (!have_rails) {
+			/*
+			 * Legacy DTBO without pwr1/pwr2 GPIOs: never cut
+			 * shared GPIO 27 while uncontrolled bias rails remain
+			 * live. Hold TP_RST + LCM_RST low briefly and proceed
+			 * to DSI LP-11 -> LCM_RST+DCS -> TP_RST=1.
+			 */
+			msleep(50);
+			mutex_lock(&q30_lcm_rst_lock);
+			if (system_state != SYSTEM_RUNNING) {
+				ctx->preparing = false;
+				mutex_unlock(&q30_lcm_rst_lock);
+				return -ESHUTDOWN;
+			}
+			mutex_unlock(&q30_lcm_rst_lock);
+			return 0;
+		}
+
+		mtk_panel_tch_power_notify(MTK_PANEL_TCH_RAIL_OFF);
+		msleep(150);
+
+		mutex_lock(&q30_lcm_rst_lock);
+		if (system_state != SYSTEM_RUNNING) {
+			ctx->preparing = false;
+			mutex_unlock(&q30_lcm_rst_lock);
+			return -ESHUTDOWN;
+		}
+		mutex_unlock(&q30_lcm_rst_lock);
+
+		/*
+		 * 3. Power up rails in exact Preloader + LK cold-boot order
+		 *    (while DSI PHY is still off / LP-00):
+		 *      (a) GPIO 27 = HIGH (200 ms, TP_RST GPIO 152 stays LOW)
+		 *      (b) GPIO 157 = HIGH (60 ms) -> GPIO 158 = HIGH (60 ms)
+		 */
+		tch_ret = mtk_panel_tch_power_notify(MTK_PANEL_TCH_RAIL_ON);
+		if (tch_ret < 0) {
+			dev_err(ctx->dev,
+				"%s: failed to re-enable shared rail (%d)\n",
+				__func__, tch_ret);
+			mutex_lock(&q30_lcm_rst_lock);
+			ctx->preparing = false;
+			mutex_unlock(&q30_lcm_rst_lock);
+			return (tch_ret == -EBUSY) ? -EIO : tch_ret;
+		}
+
+		mutex_lock(&q30_lcm_rst_lock);
+		if (system_state != SYSTEM_RUNNING) {
+			ctx->preparing = false;
+			mutex_unlock(&q30_lcm_rst_lock);
+			/* Drop shared GPIO 27 back down before returning */
+			mtk_panel_tch_power_notify(
+				MTK_PANEL_TCH_SHUTDOWN_QUIESCE);
+			mtk_panel_tch_power_notify(MTK_PANEL_TCH_RAIL_OFF);
+			return -ESHUTDOWN;
+		}
+		lcm_power_up_rails_locked(ctx);
+		mutex_unlock(&q30_lcm_rst_lock);
+		return 0;
+
+	case MTK_PANEL_COLD_RECOVER_INIT:
+		/*
+		 * 3. Re-initialize R63419 DDIC with full GPIO 85 hardware reset
+		 *    now that MT6789 DSI PHY has completed clean LP-00 -> LP-11.
+		 */
+		ctx->error = 0;
+		lcm_panel_init(ctx, false);
+		ret = ctx->error;
+
+		mutex_lock(&q30_lcm_rst_lock);
+		ctx->preparing = false;
+		if (ret == 0) {
+			ctx->reset_low = false;
+			ctx->prepared = true;
+		} else {
+			gpiod_set_value_cansleep(ctx->reset_gpio, 0);
+			ctx->reset_low = true;
+			ctx->prepared = false;
+		}
+		mutex_unlock(&q30_lcm_rst_lock);
+
+		/*
+		 * 4. Always restore S3320T power/reset (and reinit if awake) so
+		 *    touch is never left powered down even if DDIC init fails.
+		 */
+		mtk_panel_tch_power_notify(MTK_PANEL_TCH_PWR_UP);
+
+		if (ret < 0) {
+			dev_err(ctx->dev,
+				"%s: cold recovery DDIC init failed (%d)\n",
+				__func__, ret);
+			return ret;
+		}
+
+		dev_info(ctx->dev, "%s: cold recovery completed cleanly\n",
+			 __func__);
+		return 0;
+
+	case MTK_PANEL_COLD_RECOVER_ABORT: {
+		bool rails_on;
+
+		mutex_lock(&q30_lcm_rst_lock);
+		gpiod_set_value_cansleep(ctx->reset_gpio, 0);
+		ctx->reset_low = true;
+		ctx->preparing = false;
+		ctx->prepared = false;
+		rails_on = ctx->rails_powered;
+		mutex_unlock(&q30_lcm_rst_lock);
+		if (rails_on)
+			mtk_panel_tch_power_notify(MTK_PANEL_TCH_PWR_UP);
+		return 0;
+	}
+
+	default:
+		return -EINVAL;
+	}
+}
+
+static void lcm_shutdown_rails(struct drm_panel *panel)
+{
+	struct hodafone_lcm *ctx = panel_to_hodafone_lcm(panel);
+
+	if (!ctx || (!ctx->pwr1_gpio && !ctx->pwr2_gpio))
+		return;
+
+	/*
+	 * Called strictly from mtk_drm_shutdown() ->
+	 * mtk_dsi_shutdown_panel_rails() under mtk_crtc->lock AFTER MT6789 DSI
+	 * D-PHY has completed phy_power_off() (LP-00 / 0V).
+	 *
+	 * 1. Quiesce touch unconditionally (even if !ctx->rails_powered) so
+	 *    GPIO 27/152 can never remain high across shutdown after an aborted
+	 *    recovery, keeping shared GPIO 27 HIGH until GPIO 158/157 drop.
+	 */
+	mtk_panel_tch_power_notify(MTK_PANEL_TCH_SHUTDOWN_QUIESCE);
+
+	/*
+	 * 2. Assert LCM_RST (GPIO 85) low and drop panel bias rails in reverse
+	 *    LK order (GPIO 158 -> 20 ms -> GPIO 157).
+	 */
+	mutex_lock(&q30_lcm_rst_lock);
+	lcm_power_down_panel_rails_locked(ctx);
+	ctx->prepared = false;
+	mutex_unlock(&q30_lcm_rst_lock);
+
+	/*
+	 * 3. Cut shared touch+panel VDDIO rail (GPIO 27) last, then hold all
+	 *    rails and both resets at 0V for 150 ms bulk-capacitor discharge.
+	 */
+	mtk_panel_tch_power_notify(MTK_PANEL_TCH_RAIL_OFF);
+	msleep(150);
+
+	dev_info(ctx->dev,
+		 "%s: panel+touch rails cleanly discharged for shutdown\n",
+		 __func__);
+}
+
 static struct mtk_panel_funcs ext_funcs = {
 	.reset = panel_ext_reset,
 	.set_backlight_cmdq = lcm_setbacklight_cmdq,
 	.ata_check = panel_ata_check,
+	.cold_recover = lcm_cold_recover,
+	.shutdown_rails = lcm_shutdown_rails,
 };
 #endif
 
@@ -552,16 +837,42 @@ static int lcm_probe(struct mipi_dsi_device *dsi)
 		ctx->disp_pwm_gpio = NULL;
 	}
 	
-	ctx->vci_gpio = devm_gpiod_get(dev, "vci", GPIOD_OUT_HIGH);
+	ctx->vci_gpio = devm_gpiod_get_optional(dev, "vci", GPIOD_OUT_HIGH);
 	if (IS_ERR(ctx->vci_gpio)) {
-		dev_err(dev, "%s: cannot get vci gpio %ld\n",
-				__func__, PTR_ERR(ctx->vci_gpio));
+		ret = PTR_ERR(ctx->vci_gpio);
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		dev_warn(dev, "%s: cannot get vci gpio %d\n", __func__, ret);
+		ctx->vci_gpio = NULL;
 	}
-	
+
+	ctx->pwr1_gpio = devm_gpiod_get_optional(dev, "pwr1", GPIOD_OUT_HIGH);
+	if (IS_ERR(ctx->pwr1_gpio)) {
+		ret = PTR_ERR(ctx->pwr1_gpio);
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		dev_warn(dev, "%s: cannot get pwr1 gpio %d\n", __func__, ret);
+		ctx->pwr1_gpio = NULL;
+	}
+
+	ctx->pwr2_gpio = devm_gpiod_get_optional(dev, "pwr2", GPIOD_OUT_HIGH);
+	if (IS_ERR(ctx->pwr2_gpio)) {
+		ret = PTR_ERR(ctx->pwr2_gpio);
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		dev_warn(dev, "%s: cannot get pwr2 gpio %d\n", __func__, ret);
+		ctx->pwr2_gpio = NULL;
+	}
+
+	dev_info(dev, "%s: panel power rails pwr1=%s pwr2=%s\n", __func__,
+		 ctx->pwr1_gpio ? "ok" : "none",
+		 ctx->pwr2_gpio ? "ok" : "none");
+
 	ctx->board_name = (char *)of_get_property(dev->of_node, "board_name", NULL);
 	
 	ctx->prepared = true;
 	ctx->enabled = true;
+	ctx->rails_powered = true;
 
 	drm_panel_init(&ctx->panel, dev, &lcm_drm_funcs, DRM_MODE_CONNECTOR_DSI);
 
@@ -618,6 +929,13 @@ static const struct of_device_id lcm_of_match[] = {
 
 MODULE_DEVICE_TABLE(of, lcm_of_match);
 
+/*
+ * Do not register .shutdown here: panel1@0 is a child of dsi0 so a DSI child
+ * shutdown callback would execute BEFORE mtk_drm_shutdown() powers off DSI
+ * D-PHY. All shutdown rail discharge (screen-on, Doze, screen-off, and
+ * early-boot) is synchronized through mtk_drm_shutdown() ->
+ * mtk_dsi_shutdown_panel_rails() -> lcm_shutdown_rails() after phy_power_off().
+ */
 static struct mipi_dsi_driver q30_lcm_driver = {
 	.probe = lcm_probe,
 	.remove = lcm_remove,

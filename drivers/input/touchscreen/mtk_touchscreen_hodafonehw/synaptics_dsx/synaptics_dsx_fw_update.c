@@ -1095,6 +1095,7 @@ static int fwu_start_reflash(struct synaptics_rmi4_fwu_handle *fwu)
 	mutex_lock(&rmi4_data->input_dev->mutex);
 	if (rmi4_data->sensor_sleep || rmi4_data->suspend ||
 			rmi4_data->pwr_reg_disabled ||
+			rmi4_data->panel_cold_powered_down ||
 			READ_ONCE(rmi4_data->shutting_down)) {
 		mutex_unlock(&rmi4_data->input_dev->mutex);
 		dev_err(rmi4_data->pdev->dev.parent,

@@ -1297,7 +1297,12 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(dsi->phy);
 
 	DDPDBG("%s+\n", __func__);
+	if (READ_ONCE(dsi->p26_shutdown_rails_off))
+		return -ESHUTDOWN;
+	if (READ_ONCE(dsi->p26_rails_unpowered))
+		return -EIO;
 	if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL) {
+		dsi->p26_recovery_clk_dropped = false;
 		if (++dsi->clk_refcnt != 1)
 			return 0;
 	}
@@ -2381,11 +2386,16 @@ struct p26_te_diag_snapshot {
 	unsigned int edges;
 	unsigned int cands;
 	unsigned int target_pll;
+	unsigned int recover_cnt;
 	s64 min_ns;
 	s64 max_ns;
 	s64 period_ns;
 	s64 gap_thresh_ns;
 };
+
+static void mtk_dsi_fill_te_diag_snapshot_locked(
+	struct mtk_dsi *dsi, struct p26_te_diag_snapshot *snap);
+static void mtk_dsi_log_te_diag(const struct p26_te_diag_snapshot *s);
 
 static int mtk_dsi_p26_lp_tx_fast(struct mtk_dsi *dsi,
 				  const struct mipi_dsi_msg *msg)
@@ -2415,7 +2425,7 @@ static int mtk_dsi_p26_lp_tx_fast(struct mtk_dsi *dsi,
 }
 
 static int mtk_dsi_p26_lp_rx_fast(struct mtk_dsi *dsi, u8 cmd, u8 *rx_buf,
-				  u8 rx_len, ktime_t *ts_out)
+				  u8 rx_len, ktime_t *ts_out, u32 *rx_hdr_out)
 {
 	u8 max_pkt_tx[1] = { rx_len };
 	struct mipi_dsi_msg set_rd_msg = {
@@ -2437,6 +2447,9 @@ static int mtk_dsi_p26_lp_rx_fast(struct mtk_dsi *dsi, u8 cmd, u8 *rx_buf,
 	int recv_cnt = 0;
 	int ret;
 
+	if (rx_hdr_out)
+		*rx_hdr_out = 0;
+
 	ret = mtk_dsi_p26_lp_tx_fast(dsi, &set_rd_msg);
 	if (ret < 0)
 		return ret;
@@ -2453,6 +2466,11 @@ static int mtk_dsi_p26_lp_rx_fast(struct mtk_dsi *dsi, u8 cmd, u8 *rx_buf,
 				*ts_out = ktime_get();
 			for (j = 0; j < 16; j++)
 				read_data[j] = readb(dsi->regs + DSI_RX_DATA0 + j);
+			if (rx_hdr_out)
+				*rx_hdr_out = (u32)read_data[0] |
+					      ((u32)read_data[1] << 8) |
+					      ((u32)read_data[2] << 16) |
+					      ((u32)read_data[3] << 24);
 			writel(~(LPRX_RD_RDY_INT_FLAG | CMD_DONE_INT_FLAG),
 			       dsi->regs + DSI_INTSTA);
 			for (j = 0; j < 100; j++) {
@@ -2492,7 +2510,7 @@ static int mtk_dsi_p26_lp_rx_fast(struct mtk_dsi *dsi, u8 cmd, u8 *rx_buf,
 	return -ETIMEDOUT;
 }
 
-static void mtk_dsi_p26_lp_dcs_sync(struct mtk_dsi *dsi, bool send_0x35,
+static bool mtk_dsi_p26_lp_dcs_sync(struct mtk_dsi *dsi, bool send_0x35,
 				    bool full_diag)
 {
 	unsigned long flags;
@@ -2508,22 +2526,38 @@ static void mtk_dsi_p26_lp_dcs_sync(struct mtk_dsi *dsi, bool send_0x35,
 	u8 buf1[2] = { 0, 0 };
 	u8 buf2[2] = { 0, 0 };
 	u8 dcs0e = 0;
+	u32 hdr0e = 0, hdr0 = 0, hdr1 = 0, hdr2 = 0;
 	int ret0e = -ENOENT, ret0 = -ENOENT, ret1 = -ENOENT, ret2 = -ENOENT;
 	ktime_t t0 = 0, t1 = 0, t2 = 0;
 	bool need_strobe_cal;
+	bool can_cold_recover;
+	bool did_health_confirm = false;
+	bool ddic_healthy = true;
+	bool promoted_mode = false;
+	bool sched_pll = false;
+	struct p26_te_diag_snapshot promo_snap = { 0 };
 
 	if (!dsi || dsi->is_slave || dsi->ddp_comp.id != DDP_COMPONENT_DSI0)
-		return;
+		return true;
 	if ((readl(dsi->regs + DSI_MODE_CTRL) & MODE) != CMD_MODE)
-		return;
+		return true;
+
+	can_cold_recover = dsi->ext && dsi->ext->funcs &&
+			   dsi->ext->funcs->cold_recover;
 
 	for (i = 0; i < 1000; i++) {
 		if (!(readl(dsi->regs + DSI_INTSTA) & DSI_BUSY))
 			break;
 		udelay(20);
 	}
-	if (readl(dsi->regs + DSI_INTSTA) & DSI_BUSY)
-		return;
+	if (readl(dsi->regs + DSI_INTSTA) & DSI_BUSY) {
+		if (full_diag && can_cold_recover) {
+			pr_warn("[P26-TE-DIAG] DSI_BUSY stuck before DCS sync (intsta=0x%08x)\n",
+				readl(dsi->regs + DSI_INTSTA));
+			return false;
+		}
+		return true;
+	}
 
 	need_strobe_cal = full_diag && (READ_ONCE(dsi->dcs45_locked_period_ns) == 0);
 
@@ -2551,19 +2585,41 @@ static void mtk_dsi_p26_lp_dcs_sync(struct mtk_dsi *dsi, bool send_0x35,
 		 * 3-frame (~50 ms) strobe calibration: sl2 lands near sl0 so
 		 * intra-frame In-Cell LHB touch-sensing pauses cancel out.
 		 */
-		ret0e = mtk_dsi_p26_lp_rx_fast(dsi, 0x0e, &dcs0e, 1, NULL);
-		ret0 = mtk_dsi_p26_lp_rx_fast(dsi, 0x45, buf0, 2, &t0);
+		ret0e = mtk_dsi_p26_lp_rx_fast(dsi, 0x0e, &dcs0e, 1, NULL,
+					       &hdr0e);
+		ret0 = mtk_dsi_p26_lp_rx_fast(dsi, 0x45, buf0, 2, &t0, &hdr0);
 		if (ret0 >= 2) {
 			usleep_range(5500, 6000);
-			ret1 = mtk_dsi_p26_lp_rx_fast(dsi, 0x45, buf1, 2, &t1);
+			ret1 = mtk_dsi_p26_lp_rx_fast(dsi, 0x45, buf1, 2, &t1,
+						      &hdr1);
 			if (ret1 >= 2) {
 				usleep_range(44000, 45000);
 				ret2 = mtk_dsi_p26_lp_rx_fast(dsi, 0x45, buf2,
-							      2, &t2);
+							      2, &t2, &hdr2);
 			}
 		}
 	} else if (full_diag || READ_ONCE(dsi->dcs45_valid)) {
-		ret2 = mtk_dsi_p26_lp_rx_fast(dsi, 0x45, buf2, 2, &t2);
+		ret2 = mtk_dsi_p26_lp_rx_fast(dsi, 0x45, buf2, 2, &t2, &hdr2);
+		if (full_diag && can_cold_recover) {
+			u16 sl_chk = (ret2 >= 2) ?
+				     (((u16)buf2[0] << 8) | buf2[1]) : 0;
+
+			if (ret2 < 2 || sl_chk == 0 || sl_chk >= 2048) {
+				/*
+				 * Fast read failed or hit scanline 0: confirm
+				 * across > half a 60 Hz frame (~8.5 ms) plus
+				 * DCS 0x0E so healthy V-Blank line 0 never
+				 * false-triggers cold recovery.
+				 */
+				did_health_confirm = true;
+				ret0e = mtk_dsi_p26_lp_rx_fast(dsi, 0x0e,
+							       &dcs0e, 1, NULL,
+							       &hdr0e);
+				usleep_range(8000, 9000);
+				ret2 = mtk_dsi_p26_lp_rx_fast(dsi, 0x45, buf2,
+							      2, &t2, &hdr2);
+			}
+		}
 	}
 
 	mtk_dsi_cmdq_size_sel(dsi);
@@ -2577,6 +2633,7 @@ static void mtk_dsi_p26_lp_dcs_sync(struct mtk_dsi *dsi, bool send_0x35,
 		dsi->dcs0e_ret = ret0e;
 		dsi->dcs0e_val = (ret0e > 0) ? dcs0e : 0;
 		dsi->dcs45_valid = false;
+		ddic_healthy = false;
 		if (ret0 >= 2 && ret1 >= 2 && ret2 >= 2) {
 			u16 sl0 = ((u16)buf0[0] << 8) | buf0[1];
 			u16 sl1 = ((u16)buf1[0] << 8) | buf1[1];
@@ -2586,6 +2643,9 @@ static void mtk_dsi_p26_lp_dcs_sync(struct mtk_dsi *dsi, bool send_0x35,
 
 			dsi->dcs45_sl1 = sl0;
 			dsi->dcs45_sl2 = sl2;
+			if (ret0e > 0 && sl0 < 2048 && sl1 < 2048 &&
+			    sl2 < 2048 && (sl0 != sl1 || sl1 != sl2))
+				ddic_healthy = true;
 			if (sl0 < 2048 && sl1 < 2048 && sl2 < 2048 &&
 			    sl0 != sl1 && dt01 >= 4000000LL &&
 			    dt02 >= 45000000LL && dt02 <= 65000000LL) {
@@ -2643,8 +2703,55 @@ static void mtk_dsi_p26_lp_dcs_sync(struct mtk_dsi *dsi, bool send_0x35,
 						t2,
 						div_u64((u64)rem * (u64)p_ns,
 							vtot));
+					if (dsi->p26_sync_mode ==
+					    P26_SYNC_SCANLINE_PLL) {
+						dsi->vsync_period_ns = p_ns;
+						dsi->te_vblank_anchor =
+							dsi->dcs45_vblank_anchor;
+						dsi->te_vblank_locked = true;
+					}
 				}
 			}
+		}
+	} else if (did_health_confirm) {
+		u16 sl2 = (ret2 >= 2) ? (((u16)buf2[0] << 8) | buf2[1]) : 0;
+
+		dsi->dcs0e_ret = ret0e;
+		dsi->dcs0e_val = (ret0e > 0) ? dcs0e : 0;
+		if (ret0e > 0 && ret2 >= 2 && sl2 > 0 && sl2 < 2048) {
+			u16 vtot = dsi->dcs45_vtotal ? dsi->dcs45_vtotal : 1490;
+			s64 p_ns = dsi->dcs45_locked_period_ns ?
+				   dsi->dcs45_locked_period_ns :
+				   dsi->vsync_period_ns;
+			u16 rem;
+			ktime_t anchor;
+
+			if (sl2 >= vtot) {
+				vtot = sl2 + 1;
+				dsi->dcs45_vtotal = vtot;
+			}
+			if (p_ns < 15800000LL || p_ns > 17500000LL)
+				p_ns = 16666667LL;
+			dsi->dcs45_cal_t = t2;
+			dsi->dcs45_cal_sl = sl2;
+			rem = (sl2 <= P26_DCS45_TARGET_SL) ?
+			      (P26_DCS45_TARGET_SL - sl2) :
+			      (vtot + P26_DCS45_TARGET_SL - sl2);
+			anchor = ktime_add_ns(
+				t2, div_u64((u64)rem * (u64)p_ns, vtot));
+			dsi->dcs45_valid = true;
+			dsi->dcs45_sl2 = sl2;
+			dsi->dcs45_period_ns = p_ns;
+			dsi->dcs45_vblank_anchor = anchor;
+			if (dsi->p26_sync_mode == P26_SYNC_SCANLINE_PLL) {
+				dsi->vsync_period_ns = p_ns;
+				dsi->te_vblank_anchor = anchor;
+			}
+		} else {
+			dsi->dcs45_valid = false;
+			dsi->dcs45_sl1 = 0;
+			dsi->dcs45_sl2 = sl2;
+			ddic_healthy = false;
 		}
 	} else if (ret2 >= 2 && (full_diag || dsi->dcs45_valid)) {
 		u16 sl2 = ((u16)buf2[0] << 8) | buf2[1];
@@ -2743,6 +2850,26 @@ static void mtk_dsi_p26_lp_dcs_sync(struct mtk_dsi *dsi, bool send_0x35,
 		}
 	}
 
+	/*
+	 * If the 85 ms TE probe finished prematurely mid-lcm_prepare() and
+	 * latched SLOPE_MATCH_406 while dcs45 was invalid, promote cleanly
+	 * to SCANLINE_PLL (494 MHz) as soon as valid scanline phase returns.
+	 */
+	if (dsi->dcs45_valid && dsi->dcs45_vblank_anchor != 0 &&
+	    dsi->te_probe_done &&
+	    dsi->p26_sync_mode == P26_SYNC_SLOPE_MATCH_406) {
+		dsi->p26_sync_mode = P26_SYNC_SCANLINE_PLL;
+		dsi->te_vblank_locked = true;
+		dsi->vsync_period_ns = dsi->dcs45_period_ns;
+		dsi->te_vblank_anchor = dsi->dcs45_vblank_anchor;
+		dsi->p26_target_pll_clk = P26_PLL_CLK_PHASE_LOCKED;
+		promoted_mode = true;
+		mtk_dsi_fill_te_diag_snapshot_locked(dsi, &promo_snap);
+		sched_pll = (dsi->ext && dsi->ext->params &&
+			     dsi->ext->params->pll_clk !=
+			     dsi->p26_target_pll_clk);
+	}
+
 	if (dsi->dsi_reg_accessible) {
 		if (dsi->te_probe_active ||
 		    dsi->p26_sync_mode == P26_SYNC_HW_60HZ)
@@ -2754,11 +2881,25 @@ static void mtk_dsi_p26_lp_dcs_sync(struct mtk_dsi *dsi, bool send_0x35,
 	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
 
 	if (need_strobe_cal) {
-		pr_info("[P26-TE-DIAG] DCS strobe(0x35=%d): 0x0E=0x%02x(%d) 0x45=%u->%u(ret=%d/%d/%d) valid=%d period=%lldns\n",
-			send_0x35 ? 1 : 0, dcs0e, ret0e,
+		pr_info("[P26-TE-DIAG] DCS strobe(0x35=%d): 0x0E=0x%02x(%d hdr=0x%08x) 0x45=%u->%u(ret=%d/%d/%d hdr=0x%08x/0x%08x/0x%08x) valid=%d healthy=%d period=%lldns\n",
+			send_0x35 ? 1 : 0, dcs0e, ret0e, hdr0e,
 			dsi->dcs45_sl1, dsi->dcs45_sl2, ret0, ret1, ret2,
-			dsi->dcs45_valid ? 1 : 0, dsi->dcs45_period_ns);
+			hdr0, hdr1, hdr2,
+			dsi->dcs45_valid ? 1 : 0, ddic_healthy ? 1 : 0,
+			dsi->dcs45_period_ns);
+	} else if (did_health_confirm && !ddic_healthy) {
+		pr_warn("[P26-TE-DIAG] DDIC health check FAILED: 0x0E=0x%02x(ret=%d hdr=0x%08x) 0x45=%u(ret=%d hdr=0x%08x)\n",
+			dcs0e, ret0e, hdr0e,
+			(ret2 >= 2) ? (((u16)buf2[0] << 8) | buf2[1]) : 0U,
+			ret2, hdr2);
 	}
+
+	if (promoted_mode)
+		mtk_dsi_log_te_diag(&promo_snap);
+	if (sched_pll)
+		schedule_work(&dsi->p26_pll_work);
+
+	return ddic_healthy;
 }
 
 static void mtk_dsi_p26_pll_work_fn(struct work_struct *work)
@@ -2774,6 +2915,11 @@ static void mtk_dsi_p26_pll_work_fn(struct work_struct *work)
 		return;
 
 	DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);
+	if (!dsi->output_en || READ_ONCE(dsi->p26_recovering) ||
+	    READ_ONCE(dsi->p26_shutdown_rails_off)) {
+		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
+		return;
+	}
 	target_pll = READ_ONCE(dsi->p26_target_pll_clk);
 	if (target_pll != P26_PLL_CLK_PHASE_LOCKED &&
 	    target_pll != P26_PLL_CLK_SLOPE_MATCH) {
@@ -2795,6 +2941,7 @@ static void mtk_dsi_p26_pll_work_fn(struct work_struct *work)
 	mtk_mipi_tx_pll_rate_set_adpt(dsi->phy, rate);
 
 	if (mtk_crtc->enabled && !mtk_drm_is_idle(&mtk_crtc->base) &&
+	    READ_ONCE(dsi->dsi_reg_accessible) &&
 	    dsi->clk_refcnt > 0 &&
 	    mtk_crtc->gce_obj.client[CLIENT_CFG]) {
 		struct cmdq_pkt *cmdq_handle = NULL;
@@ -2876,6 +3023,25 @@ static void mtk_dsi_emit_vsync_tick(struct mtk_dsi *dsi, ktime_t now,
 			mtk_crtc_vblank_irq(&mtk_crtc->base);
 		}
 	}
+}
+
+static void mtk_dsi_fill_te_diag_snapshot_locked(
+	struct mtk_dsi *dsi, struct p26_te_diag_snapshot *snap)
+{
+	snap->mode = dsi->p26_sync_mode;
+	snap->dcs0e = dsi->dcs0e_val;
+	snap->dcs0e_ret = dsi->dcs0e_ret;
+	snap->sl1 = dsi->dcs45_sl1;
+	snap->sl2 = dsi->dcs45_sl2;
+	snap->edges = dsi->te_probe_edges;
+	snap->cands = dsi->te_cand_cnt;
+	snap->target_pll = dsi->p26_target_pll_clk;
+	snap->recover_cnt = dsi->p26_cold_recover_cnt;
+	snap->min_ns = (dsi->te_min_delta_ns == LLONG_MAX) ?
+		       0 : dsi->te_min_delta_ns;
+	snap->max_ns = dsi->te_max_delta_ns;
+	snap->period_ns = dsi->vsync_period_ns;
+	snap->gap_thresh_ns = dsi->locked_gap_thresh_ns;
 }
 
 static void mtk_dsi_finish_te_probe_locked(struct mtk_dsi *dsi,
@@ -2995,21 +3161,8 @@ out_cfg_irq:
 		writel(inten, dsi->regs + DSI_INTEN);
 	}
 
-	if (snap) {
-		snap->mode = dsi->p26_sync_mode;
-		snap->dcs0e = dsi->dcs0e_val;
-		snap->dcs0e_ret = dsi->dcs0e_ret;
-		snap->sl1 = dsi->dcs45_sl1;
-		snap->sl2 = dsi->dcs45_sl2;
-		snap->edges = dsi->te_probe_edges;
-		snap->cands = dsi->te_cand_cnt;
-		snap->target_pll = dsi->p26_target_pll_clk;
-		snap->min_ns = (dsi->te_min_delta_ns == LLONG_MAX) ?
-			       0 : dsi->te_min_delta_ns;
-		snap->max_ns = dsi->te_max_delta_ns;
-		snap->period_ns = dsi->vsync_period_ns;
-		snap->gap_thresh_ns = dsi->locked_gap_thresh_ns;
-	}
+	if (snap)
+		mtk_dsi_fill_te_diag_snapshot_locked(dsi, snap);
 
 	if (need_pll_work) {
 		*need_pll_work = (dsi->ext && dsi->ext->params &&
@@ -3018,17 +3171,24 @@ out_cfg_irq:
 	}
 }
 
+static DEFINE_SPINLOCK(p26_te_diag_lock);
 static char p26_te_diag_str[224] = "uninitialized";
 module_param_string(p26_te_diag, p26_te_diag_str, sizeof(p26_te_diag_str), 0444);
 
 static void mtk_dsi_log_te_diag(const struct p26_te_diag_snapshot *s)
 {
-	scnprintf(p26_te_diag_str, sizeof(p26_te_diag_str),
-		  "mode=%u edges=%u min=%lld max=%lld cands=%u gap_thr=%lld period=%lld pll=%u dcs0e=0x%02x(%d) sl=%u->%u",
+	char local_buf[sizeof(p26_te_diag_str)];
+	unsigned long flags;
+
+	scnprintf(local_buf, sizeof(local_buf),
+		  "mode=%u edges=%u min=%lld max=%lld cands=%u gap_thr=%lld period=%lld pll=%u dcs0e=0x%02x(%d) sl=%u->%u rec=%u",
 		  s->mode, s->edges, s->min_ns, s->max_ns, s->cands,
 		  s->gap_thresh_ns, s->period_ns, s->target_pll,
-		  s->dcs0e, s->dcs0e_ret, s->sl1, s->sl2);
-	pr_info("[P26-TE-DIAG] %s\n", p26_te_diag_str);
+		  s->dcs0e, s->dcs0e_ret, s->sl1, s->sl2, s->recover_cnt);
+	spin_lock_irqsave(&p26_te_diag_lock, flags);
+	strscpy(p26_te_diag_str, local_buf, sizeof(p26_te_diag_str));
+	spin_unlock_irqrestore(&p26_te_diag_lock, flags);
+	pr_info("[P26-TE-DIAG] %s\n", local_buf);
 }
 
 static void mtk_dsi_handle_cmd_te_irq(struct mtk_dsi *dsi)
@@ -3257,6 +3417,7 @@ static enum hrtimer_restart mtk_dsi_vsync_hrtimer_fn(struct hrtimer *timer)
 	dsi->vsync_tick_cnt++;
 	if (dsi->p26_sync_mode == P26_SYNC_TE_GAP_PLL &&
 	    dsi->trig_loop_active && dsi->dsi_reg_accessible &&
+	    !READ_ONCE(dsi->p26_recovering) &&
 	    !dsi->te_probe_active && (dsi->vsync_tick_cnt % 300U) == 0U) {
 		dsi->te_probe_active = true;
 		dsi->te_probe_edges = 0;
@@ -3327,6 +3488,10 @@ void mtk_dsi_cmd_vsync_start(struct drm_crtc *crtc)
 	ideal_ns = (s64)DIV_ROUND_CLOSEST_ULL(1000000000ULL, vrefresh);
 
 	spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+	if (READ_ONCE(dsi->p26_shutdown_rails_off)) {
+		spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+		return;
+	}
 	if (!dsi->te_vblank_locked ||
 	    dsi->vsync_period_ns < 15000000LL ||
 	    dsi->vsync_period_ns > 18500000LL)
@@ -3391,6 +3556,10 @@ void mtk_dsi_cmd_vsync_on_vblank_enable(struct drm_crtc *crtc)
 
 	dsi = container_of(output_comp, struct mtk_dsi, ddp_comp);
 	spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+	if (READ_ONCE(dsi->p26_shutdown_rails_off)) {
+		spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+		return;
+	}
 	if (!dsi->vsync_timer_active) {
 		now = ktime_get();
 		target = mtk_dsi_calc_next_vsync_locked(dsi, now, 200000LL);
@@ -3737,9 +3906,16 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
 
 	if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL) {
 		if (dsi->clk_refcnt == 0) {
-			DDPAEE("%s:%d, invalid cnt:%d\n",
-				__func__, __LINE__,
-				dsi->clk_refcnt);
+			if (dsi->p26_recovery_clk_dropped) {
+				dsi->p26_recovery_clk_dropped = false;
+				return;
+			}
+			if (system_state == SYSTEM_RUNNING &&
+			    !READ_ONCE(dsi->p26_shutdown_rails_off) &&
+			    !READ_ONCE(dsi->p26_rails_unpowered))
+				DDPAEE("%s:%d, invalid cnt:%d\n",
+					__func__, __LINE__,
+					dsi->clk_refcnt);
 			return;
 		}
 
@@ -4853,6 +5029,236 @@ static void check_panel_connection(struct drm_crtc *crtc, struct mtk_dsi *dsi)
 	}
 }
 
+static void mtk_dsi_rearm_te_probe_locked(struct mtk_dsi *dsi)
+{
+	ktime_t now = ktime_get();
+
+	dsi->p26_sync_mode = P26_SYNC_PROBING;
+	dsi->te_probe_active = true;
+	dsi->te_probe_edges = 0;
+	dsi->te_probe_max_edges = 4200;
+	dsi->te_probe_start = now;
+	dsi->te_probe_deadline = ktime_add_ns(now, 85000000LL);
+	dsi->te_first_edge = 0;
+	dsi->te_last_edge = 0;
+	dsi->te_min_delta_ns = LLONG_MAX;
+	dsi->te_max_delta_ns = 0;
+	dsi->te_cand_cnt = 0;
+	if (dsi->dsi_reg_accessible)
+		writel(~TE_RDY_INT_FLAG, dsi->regs + DSI_INTSTA);
+}
+
+static int mtk_dsi_p26_cold_recover(struct mtk_dsi *dsi, const char *reason)
+{
+	unsigned long flags;
+	struct p26_te_diag_snapshot snap = { 0 };
+	bool log_snap = false;
+	bool need_pll_work = false;
+	bool was_unpowered;
+	int saved_clk_cnt;
+	int ret;
+
+	if (!dsi || dsi->is_slave || dsi->slave_dsi || !dsi->panel ||
+	    !dsi->ext || !dsi->ext->funcs || !dsi->ext->funcs->cold_recover)
+		return -EOPNOTSUPP;
+	if (system_state != SYSTEM_RUNNING)
+		return -ESHUTDOWN;
+
+	was_unpowered = READ_ONCE(dsi->p26_rails_unpowered);
+
+	pr_warn("[P26-TE-DIAG] Triggering cold panel recovery (reason=%s cnt=%u)\n",
+		reason, dsi->p26_cold_recover_cnt + 1U);
+
+	/*
+	 * 1. Put MT6789 DSI host & D-PHY into true ULPS / powered-off state
+	 *    (0V / LP-00 on all lanes) so cutting GPIO 27/158/157 never
+	 *    back-powers R63419 through MIPI ESD diodes and power-up matches
+	 *    LK cold boot. Drain extra clk_refcnt refs first (matching MTK's
+	 *    mode-switch pattern) so the final mtk_dsi_poweroff() truly calls
+	 *    phy_power_off() and clears dsi_reg_accessible.
+	 */
+	spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+	WRITE_ONCE(dsi->p26_recovering, true);
+	dsi->te_probe_active = false;
+	if (dsi->dsi_reg_accessible)
+		writel(0, dsi->regs + DSI_INTEN);
+	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+
+	saved_clk_cnt = dsi->clk_refcnt;
+	if (was_unpowered && saved_clk_cnt < 2)
+		saved_clk_cnt = 2;
+	if (dsi->clk_refcnt > 0 && READ_ONCE(dsi->dsi_reg_accessible)) {
+		writel(0, dsi->regs + DSI_START);
+		mtk_dsi_mask(dsi, DSI_TXRX_CTRL, EXT_TE_EN, 0);
+		mtk_dsi_clk_hs_mode(dsi, 0);
+		udelay(30);
+		mtk_dsi_reset_engine(dsi);
+		mtk_dsi_enter_ulps(dsi);
+		mtk_dsi_disable(dsi);
+		mtk_dsi_stop(dsi);
+	}
+	while (dsi->clk_refcnt > 1)
+		mtk_dsi_poweroff(dsi);
+	if (dsi->clk_refcnt > 0)
+		mtk_dsi_poweroff(dsi);
+
+	/*
+	 * 2. Stage 0 (DSI OFF / LP-00): quiesce touch, discharge GPIO 27/158/157
+	 *    for 150 ms, then power GPIO 27 -> 157 -> 158 back up in Preloader +
+	 *    LK cold-boot order.
+	 */
+	ret = dsi->ext->funcs->cold_recover(dsi->panel,
+					    MTK_PANEL_COLD_RECOVER_POWER_CYCLE);
+	if (ret == -ESHUTDOWN) {
+		dsi->output_en = false;
+		WRITE_ONCE(dsi->p26_shutdown_rails_off, true);
+		WRITE_ONCE(dsi->p26_recovering, false);
+		return ret;
+	}
+	if (ret == -EBUSY && was_unpowered) {
+		dsi->output_en = false;
+		WRITE_ONCE(dsi->p26_recovering, false);
+		return ret;
+	}
+	if (ret < 0 && ret != -EBUSY) {
+		/*
+		 * Keep DSI D-PHY powered off (LP-00) when panel rails failed
+		 * to come back up so neither cold_recover nor mtk_dsi_poweron
+		 * ever drives LP-11 onto 0V rails until a future recovery
+		 * brings the rails back up.
+		 */
+		dsi->ext->funcs->cold_recover(dsi->panel,
+					      MTK_PANEL_COLD_RECOVER_ABORT);
+		dsi->output_en = false;
+		WRITE_ONCE(dsi->p26_rails_unpowered, true);
+		dsi->p26_recovery_clk_dropped = true;
+		WRITE_ONCE(dsi->p26_recovering, false);
+		pr_err("[P26-TE-DIAG] Cold rail power-cycle failed (%d)\n", ret);
+		return ret;
+	}
+
+	/* Rails are guaranteed powered up (ret == 0 or -EBUSY on live rails) */
+	if (ret == 0)
+		WRITE_ONCE(dsi->p26_rails_unpowered, false);
+
+	/*
+	 * 3. Re-power MT6789 DSI PHY & host cleanly (LP-00 -> LP-11 stop state)
+	 *    matching LK cold boot and restoring saved_clk_cnt exactly.
+	 */
+	if (mtk_preconfig_dsi_enable(dsi) < 0) {
+		if (ret != -EBUSY)
+			dsi->ext->funcs->cold_recover(
+				dsi->panel, MTK_PANEL_COLD_RECOVER_ABORT);
+		dsi->output_en = false;
+		dsi->p26_recovery_clk_dropped = true;
+		WRITE_ONCE(dsi->p26_recovering, false);
+		pr_err("[P26-TE-DIAG] Failed to re-enable DSI after rail cycle\n");
+		return -EIO;
+	}
+	while (dsi->clk_refcnt < saved_clk_cnt) {
+		if (mtk_dsi_poweron(dsi) < 0)
+			break;
+	}
+
+	/* Keep DSI IRQs masked while re-initializing DDIC */
+	spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+	dsi->te_probe_active = false;
+	writel(0, dsi->regs + DSI_INTEN);
+	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+
+	if (ret == -EBUSY) {
+		spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+		if (!dsi->te_probe_done && dsi->trig_loop_active)
+			mtk_dsi_rearm_te_probe_locked(dsi);
+		WRITE_ONCE(dsi->p26_recovering, false);
+		spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+		mtk_dsi_set_interrupt_enable(dsi);
+		return ret;
+	}
+
+	/*
+	 * 4. Stage 1 (fresh DSI LP-11): full GPIO 85 reset + DCS init +
+	 *    restore S3320T touch reset/config.
+	 */
+	ret = dsi->ext->funcs->cold_recover(dsi->panel,
+					    MTK_PANEL_COLD_RECOVER_INIT);
+
+	/*
+	 * Cold power-cycling R63419 resets its internal scanline oscillator
+	 * phase; wipe all pre-power-cycle V-Blank phase/anchor state so stale
+	 * timestamps can never be reused.
+	 */
+	spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+	dsi->p26_cold_recover_cnt++;
+	dsi->dcs45_valid = false;
+	dsi->dcs45_locked_period_ns = 0;
+	dsi->dcs45_cal_t = 0;
+	dsi->dcs45_vblank_anchor = 0;
+	dsi->te_vblank_locked = false;
+	dsi->te_vblank_anchor = 0;
+	dsi->te_probe_done = false;
+	dsi->p26_sync_mode = P26_SYNC_PROBING;
+	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+
+	if (ret < 0) {
+		mtk_dsi_set_interrupt_enable(dsi);
+		WRITE_ONCE(dsi->p26_recovering, false);
+		pr_err("[P26-TE-DIAG] Cold panel recovery init failed (%d)\n",
+		       ret);
+		return ret;
+	}
+
+	/*
+	 * 5. Verify R63419 DDIC liveness with full 3-sample 0x0E + 0x45 strobe
+	 *    calibration and establish a fresh V-Blank phase lock.
+	 */
+	if (!mtk_dsi_p26_lp_dcs_sync(dsi, false, true)) {
+		drm_panel_unprepare(dsi->panel);
+		mtk_dsi_set_interrupt_enable(dsi);
+		WRITE_ONCE(dsi->p26_recovering, false);
+		pr_err("[P26-TE-DIAG] DDIC still unhealthy after cold recovery\n");
+		return -EIO;
+	}
+
+	spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+	if (dsi->dcs45_valid && dsi->dcs45_vblank_anchor != 0) {
+		dsi->p26_sync_mode = P26_SYNC_SCANLINE_PLL;
+		dsi->te_probe_done = true;
+		dsi->te_probe_active = false;
+		dsi->te_vblank_locked = true;
+		dsi->vsync_period_ns = dsi->dcs45_period_ns;
+		dsi->te_vblank_anchor = dsi->dcs45_vblank_anchor;
+		dsi->p26_target_pll_clk = P26_PLL_CLK_PHASE_LOCKED;
+		mtk_dsi_fill_te_diag_snapshot_locked(dsi, &snap);
+		log_snap = true;
+	} else if (dsi->trig_loop_active) {
+		/*
+		 * Strobe jitter rejected dcs45_valid while DDIC is healthy:
+		 * re-arm TE probe with a fresh deadline (te_vblank_locked is
+		 * cleared, so no stale pre-power-cycle anchor is kept).
+		 */
+		mtk_dsi_rearm_te_probe_locked(dsi);
+	}
+	WRITE_ONCE(dsi->p26_recovering, false);
+	if (dsi->output_en && dsi->ext->params &&
+	    dsi->p26_target_pll_clk &&
+	    dsi->ext->params->pll_clk != dsi->p26_target_pll_clk)
+		need_pll_work = true;
+	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+
+	mtk_dsi_set_interrupt_enable(dsi);
+
+	if (log_snap)
+		mtk_dsi_log_te_diag(&snap);
+	if (need_pll_work)
+		schedule_work(&dsi->p26_pll_work);
+
+	pr_info("[P26-TE-DIAG] Cold panel recovery succeeded (cnt=%u dcs0e=0x%02x(%d) sl=%u->%u)\n",
+		dsi->p26_cold_recover_cnt, dsi->dcs0e_val, dsi->dcs0e_ret,
+		dsi->dcs45_sl1, dsi->dcs45_sl2);
+	return 0;
+}
+
 static void mtk_output_dsi_enable(struct mtk_dsi *dsi,
 	int force_lcm_update)
 {
@@ -4864,6 +5270,7 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi,
 	struct mtk_crtc_state *mtk_state = to_mtk_crtc_state(crtc->state);
 	unsigned int mode_id = mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX];
 	unsigned int mode_chg_index = 0;
+	bool recovered_in_prepare = false;
 
 	DDPINFO("%s +\n", __func__);
 
@@ -4886,18 +5293,46 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi,
 	}
 	*/
 
-	ret = mtk_preconfig_dsi_enable(dsi);
-	if (ret < 0) {
-		dev_err(dsi->dev, "config dsi fail: %d", ret);
-		return;
+	if (!dsi->is_slave && dsi->ddp_comp.id == DDP_COMPONENT_DSI0 &&
+	    mtk_dsi_is_cmd_mode(&dsi->ddp_comp) &&
+	    READ_ONCE(dsi->p26_rails_unpowered)) {
+		if (READ_ONCE(dsi->p26_shutdown_rails_off) ||
+		    mtk_dsi_p26_cold_recover(dsi, "rails_off") != 0) {
+			DDPPR_ERR("failed to recover unpowered panel rails\n");
+			goto err_dsi_power_off;
+		}
+		dsi->p26_coldboot_dcs_done = true;
+		recovered_in_prepare = true;
+	} else {
+		ret = mtk_preconfig_dsi_enable(dsi);
+		if (ret < 0) {
+			dev_err(dsi->dev, "config dsi fail: %d", ret);
+			return;
+		}
 	}
 
 	if (dsi->panel) {
 		DDP_PROFILE("[PROFILE] %s panel init start\n", __func__);
-		if (((!dsi->doze_enabled && !dsi->pending_switch) || force_lcm_update)
+		if (!recovered_in_prepare &&
+		    ((!dsi->doze_enabled && !dsi->pending_switch) || force_lcm_update)
 			&& drm_panel_prepare(dsi->panel)) {
-			DDPPR_ERR("failed to prepare the panel\n");
-			return;
+			if (!dsi->is_slave &&
+			    dsi->ddp_comp.id == DDP_COMPONENT_DSI0 &&
+			    mtk_dsi_is_cmd_mode(&dsi->ddp_comp) &&
+			    !new_doze_state && dsi->ext && dsi->ext->funcs &&
+			    dsi->ext->funcs->cold_recover) {
+				if (mtk_dsi_p26_cold_recover(
+					    dsi, "prepare_fail") == 0) {
+					dsi->p26_coldboot_dcs_done = true;
+					recovered_in_prepare = true;
+				} else {
+					DDPPR_ERR("failed to prepare the panel\n");
+					goto err_dsi_power_off;
+				}
+			} else {
+				DDPPR_ERR("failed to prepare the panel\n");
+				return;
+			}
 		}
 		DDP_PROFILE("[PROFILE] %s panel init end\n", __func__);
 		mode_chg_index = mtk_crtc->mode_change_index;
@@ -4943,7 +5378,15 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi,
 	if (!dsi->is_slave && dsi->ddp_comp.id == DDP_COMPONENT_DSI0 &&
 	    mtk_dsi_is_cmd_mode(&dsi->ddp_comp) && !new_doze_state) {
 		dsi->p26_coldboot_dcs_done = true;
-		mtk_dsi_p26_lp_dcs_sync(dsi, false, true);
+		if (!recovered_in_prepare &&
+		    !mtk_dsi_p26_lp_dcs_sync(dsi, false, true)) {
+			int rec_ret = mtk_dsi_p26_cold_recover(
+				dsi, "wake_dcs_dead");
+
+			if (rec_ret < 0 && rec_ret != -EOPNOTSUPP &&
+			    rec_ret != -EBUSY)
+				goto err_dsi_power_off;
+		}
 	}
 
 	/*
@@ -5020,12 +5463,21 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi,
 	dsi->output_en = true;
 	dsi->doze_enabled = new_doze_state;
 
+	if (!dsi->is_slave && dsi->ddp_comp.id == DDP_COMPONENT_DSI0 &&
+	    mtk_dsi_is_cmd_mode(&dsi->ddp_comp) && dsi->ext &&
+	    dsi->ext->params && READ_ONCE(dsi->p26_target_pll_clk) &&
+	    dsi->ext->params->pll_clk != READ_ONCE(dsi->p26_target_pll_clk))
+		schedule_work(&dsi->p26_pll_work);
+
 	DDPINFO("%s -\n", __func__);
 	return;
 
 err_dsi_power_off:
-	mtk_dsi_stop(dsi);
-	mtk_dsi_poweroff(dsi);
+	if (dsi->clk_refcnt > 0) {
+		if (READ_ONCE(dsi->dsi_reg_accessible))
+			mtk_dsi_stop(dsi);
+		mtk_dsi_poweroff(dsi);
+	}
 }
 
 static int mtk_dsi_stop_vdo_mode(struct mtk_dsi *dsi, void *handle);
@@ -5090,6 +5542,7 @@ static void mtk_output_dsi_disable(struct mtk_dsi *dsi, struct cmdq_pkt *cmdq_ha
 	bool new_doze_state = mtk_dsi_doze_state(dsi);
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(dsi->encoder.crtc);
 	bool skip_panel_switch = mtk_dsi_skip_panel_switch(dsi);
+	bool dsi_hw_active;
 
 	DDPINFO("%s+ doze_enabled:%d\n", __func__, new_doze_state);
 	if (!dsi->output_en)
@@ -5097,8 +5550,9 @@ static void mtk_output_dsi_disable(struct mtk_dsi *dsi, struct cmdq_pkt *cmdq_ha
 
 	mtk_drm_crtc_wait_blank(mtk_crtc);
 
-	/* 1. If not doze mode, turn off backlight */
-	if (dsi->panel && ((!new_doze_state && !skip_panel_switch) || force_lcm_update)) {
+	/* 1. If not doze mode (or shutting down), turn off backlight */
+	if (dsi->panel && ((!new_doze_state && !skip_panel_switch) ||
+	    force_lcm_update || system_state != SYSTEM_RUNNING)) {
 		if (drm_panel_disable(dsi->panel)) {
 			DRM_ERROR("failed to disable the panel\n");
 			return;
@@ -5106,19 +5560,25 @@ static void mtk_output_dsi_disable(struct mtk_dsi *dsi, struct cmdq_pkt *cmdq_ha
 	}
 	dsi->pending_switch = skip_panel_switch;
 
+	dsi_hw_active = disp_helper_get_stage() != DISP_HELPER_STAGE_NORMAL ||
+			(dsi->clk_refcnt > 0 &&
+			 READ_ONCE(dsi->dsi_reg_accessible));
+
 	/* 2. If VDO mode, stop it and set to CMD mode */
 	if (!mtk_dsi_is_cmd_mode(&dsi->ddp_comp)) {
-		mtk_dsi_stop_vdo_mode(dsi, cmdq_handle);
+		if (dsi_hw_active)
+			mtk_dsi_stop_vdo_mode(dsi, cmdq_handle);
 		if (cmdq_handle) {
-			cmdq_pkt_flush(cmdq_handle);
+			if (dsi_hw_active)
+				cmdq_pkt_flush(cmdq_handle);
 			cmdq_pkt_destroy(cmdq_handle);
 		}
 	} else {
-		if (need_wait == true)
+		if (need_wait == true && dsi_hw_active)
 			mtk_dsi_wait_cmd_frame_done(dsi, force_lcm_update);
 	}
 
-	if (dsi->slave_dsi)
+	if (dsi->slave_dsi && dsi_hw_active)
 		mtk_dsi_dual_enable(dsi, false);
 
 	if (mtk_crtc_with_trigger_loop(dsi->encoder.crtc))
@@ -5129,8 +5589,9 @@ static void mtk_output_dsi_disable(struct mtk_dsi *dsi, struct cmdq_pkt *cmdq_ha
 		mtk_crtc_stop_event_loop(dsi->encoder.crtc);
 
 	/* 3. turn off panel or set to doze mode */
-	if (dsi->panel) {
-		if ((!new_doze_state && !skip_panel_switch) || force_lcm_update) {
+	if (dsi->panel && dsi_hw_active) {
+		if ((!new_doze_state && !skip_panel_switch) ||
+		    force_lcm_update || system_state != SYSTEM_RUNNING) {
 			if (drm_panel_unprepare(dsi->panel))
 				DRM_ERROR("failed to unprepare the panel\n");
 		} else if (new_doze_state && !dsi->doze_enabled) {
@@ -5139,11 +5600,15 @@ static void mtk_output_dsi_disable(struct mtk_dsi *dsi, struct cmdq_pkt *cmdq_ha
 	}
 
 	/* set DSI into ULPS mode */
-	mtk_dsi_reset_engine(dsi);
-	mtk_dsi_enter_ulps(dsi);
-	mtk_dsi_disable(dsi);
-	mtk_dsi_stop(dsi);
-	mtk_dsi_poweroff(dsi);
+	if (dsi_hw_active) {
+		mtk_dsi_reset_engine(dsi);
+		mtk_dsi_enter_ulps(dsi);
+		mtk_dsi_disable(dsi);
+		mtk_dsi_stop(dsi);
+		mtk_dsi_poweroff(dsi);
+	} else if (dsi->clk_refcnt > 0) {
+		mtk_dsi_poweroff(dsi);
+	}
 
 	if (dsi->slave_dsi) {
 		/* set DSI into ULPS mode */
@@ -6505,8 +6970,22 @@ int mtk_dsi_porch_setting(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 /* TODO: refactor to remove duplicate code */
 static void mtk_dsi_enter_idle(struct mtk_dsi *dsi)
 {
-	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(dsi->encoder.crtc);
+	struct mtk_drm_crtc *mtk_crtc = dsi->encoder.crtc ?
+		to_mtk_crtc(dsi->encoder.crtc) : NULL;
 	unsigned long flags;
+
+	/*
+	 * If mtk_output_dsi_enable() aborted via err_dsi_power_off (leaving
+	 * mtk_crtc->enabled=true, dsi->output_en=false, clk_refcnt=1 held by
+	 * CRTC only), skip DSI idle poweroff so CRTC's single clk_refcnt stays
+	 * balanced across idle/blank (preserving AOD !mtk_crtc->enabled calls).
+	 */
+	if (mtk_crtc && mtk_crtc->enabled && !dsi->output_en)
+		return;
+
+	if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL &&
+	    (dsi->clk_refcnt == 0 || !READ_ONCE(dsi->dsi_reg_accessible)))
+		return;
 
 	mtk_dsi_poll_for_idle(dsi, NULL);
 
@@ -6526,7 +7005,12 @@ static void mtk_dsi_enter_idle(struct mtk_dsi *dsi)
 
 static void mtk_dsi_leave_idle(struct mtk_dsi *dsi)
 {
+	struct mtk_drm_crtc *mtk_crtc = dsi->encoder.crtc ?
+		to_mtk_crtc(dsi->encoder.crtc) : NULL;
 	int ret;
+
+	if (mtk_crtc && mtk_crtc->enabled && !dsi->output_en)
+		return;
 
 	ret = mtk_dsi_poweron(dsi);
 
@@ -6550,15 +7034,21 @@ static void mtk_dsi_leave_idle(struct mtk_dsi *dsi)
 
 	if (!dsi->is_slave && dsi->ddp_comp.id == DDP_COMPONENT_DSI0 &&
 	    mtk_dsi_is_cmd_mode(&dsi->ddp_comp)) {
-		if (!dsi->p26_coldboot_dcs_done) {
+		if (!dsi->p26_coldboot_dcs_done &&
+		    system_state == SYSTEM_RUNNING) {
 			unsigned long flags;
 
 			dsi->p26_coldboot_dcs_done = true;
-			mtk_dsi_p26_lp_dcs_sync(dsi, true, true);
+			if (!mtk_dsi_p26_lp_dcs_sync(dsi, true, true)) {
+				mtk_dsi_p26_cold_recover(dsi, "boot_dcs_dead");
+				if (dsi->clk_refcnt == 0)
+					return;
+			}
 			spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
 			dsi->te_probe_done = false;
 			spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
-		} else if (READ_ONCE(dsi->dcs45_valid)) {
+		} else if (READ_ONCE(dsi->dcs45_valid) &&
+			   system_state == SYSTEM_RUNNING) {
 			mtk_dsi_p26_lp_dcs_sync(dsi, false, false);
 		}
 	}
@@ -6585,6 +7075,88 @@ static void mtk_dsi_leave_idle(struct mtk_dsi *dsi)
 
 	mtk_dsi_set_mode(dsi);
 	mtk_dsi_clk_hs_mode(dsi, 1);
+}
+
+void mtk_dsi_shutdown_panel_rails(struct mtk_ddp_comp *comp)
+{
+	struct mtk_dsi *dsi;
+	struct mtk_drm_crtc *mtk_crtc;
+	unsigned long flags;
+
+	if (!comp || comp->id != DDP_COMPONENT_DSI0)
+		return;
+
+	dsi = container_of(comp, struct mtk_dsi, ddp_comp);
+	if (!dsi->panel || !dsi->ext || !dsi->ext->funcs ||
+	    !dsi->ext->funcs->shutdown_rails)
+		return;
+
+	mtk_crtc = dsi->ddp_comp.mtk_crtc;
+	if (mtk_crtc)
+		DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);
+
+	/*
+	 * Block any concurrent VSYNC/TE/PLL callback or mtk_dsi_poweron()
+	 * from re-arming timers or powering DSI back on during shutdown.
+	 */
+	spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+	WRITE_ONCE(dsi->p26_shutdown_rails_off, true);
+	dsi->trig_loop_active = false;
+	dsi->vsync_timer_active = false;
+	dsi->te_probe_active = false;
+	if (dsi->dsi_reg_accessible)
+		writel(readl(dsi->regs + DSI_INTEN) & ~TE_RDY_INT_FLAG,
+		       dsi->regs + DSI_INTEN);
+	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+
+	/*
+	 * Ensure trigger/event loops, panel, and DSI host & D-PHY are truly
+	 * powered off (LP-00 / 0V) before discharging panel & touch rails,
+	 * including early-boot pre-modeset shutdown where
+	 * drm_atomic_helper_shutdown() is a no-op because crtc->state->active
+	 * is still false while boot logo DSI is active.
+	 */
+	if (mtk_crtc && mtk_crtc_with_trigger_loop(&mtk_crtc->base))
+		mtk_crtc_stop_trig_loop(&mtk_crtc->base);
+	if (mtk_crtc && mtk_crtc_with_event_loop(&mtk_crtc->base) &&
+	    mtk_dsi_is_cmd_mode(&dsi->ddp_comp))
+		mtk_crtc_stop_event_loop(&mtk_crtc->base);
+
+	if (dsi->output_en) {
+		drm_panel_disable(dsi->panel);
+		if (dsi->clk_refcnt > 0 &&
+		    READ_ONCE(dsi->dsi_reg_accessible))
+			drm_panel_unprepare(dsi->panel);
+		dsi->output_en = false;
+	}
+	if (dsi->clk_refcnt > 0) {
+		if (READ_ONCE(dsi->dsi_reg_accessible)) {
+			mtk_dsi_reset_engine(dsi);
+			mtk_dsi_enter_ulps(dsi);
+			mtk_dsi_disable(dsi);
+			mtk_dsi_stop(dsi);
+		}
+		while (dsi->clk_refcnt > 0)
+			mtk_dsi_poweroff(dsi);
+	}
+
+	/*
+	 * Ensure any in-flight vsync_hrtimer callback has completed before
+	 * discharging panel rails (safe under mtk_crtc->lock: vsync_hrtimer_fn
+	 * only takes vsync_pll_lock, never mtk_crtc->lock).
+	 */
+	hrtimer_cancel(&dsi->vsync_hrtimer);
+
+	dsi->ext->funcs->shutdown_rails(dsi->panel);
+
+	if (mtk_crtc)
+		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
+
+	/*
+	 * Drain any p26_pll_work queued right before TE IRQ was masked
+	 * (must run outside mtk_crtc->lock to avoid ABBA with pll_work_fn).
+	 */
+	cancel_work_sync(&dsi->p26_pll_work);
 }
 
 static void mtk_dsi_clk_change(struct mtk_dsi *dsi, int en)

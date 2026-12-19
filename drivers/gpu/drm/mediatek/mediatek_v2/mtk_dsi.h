@@ -142,6 +142,10 @@ struct mtk_dsi {
 	bool te_probe_done;
 	bool te_vblank_locked;
 	bool p26_coldboot_dcs_done;
+	bool p26_recovering;
+	bool p26_shutdown_rails_off;
+	bool p26_rails_unpowered;
+	bool p26_recovery_clk_dropped;
 	bool dcs45_valid;
 	u8 p26_sync_mode;
 	u8 dcs0e_val;
@@ -171,6 +175,7 @@ struct mtk_dsi {
 	s64 vsync_period_ns;
 	ktime_t next_vsync_target;
 	unsigned int vsync_tick_cnt;
+	unsigned int p26_cold_recover_cnt;
 };
 
 enum dsi_porch_type;

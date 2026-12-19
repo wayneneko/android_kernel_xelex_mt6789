@@ -21,8 +21,11 @@ struct _panel_rst_ctx {
 };
 
 static DEFINE_MUTEX(panel_ext_lock);
+static DEFINE_MUTEX(panel_tch_power_lock);
 static LIST_HEAD(panel_ext_list);
 static struct _panel_rst_ctx panel_rst_ctx;
+static panel_tch_power_cb panel_tch_pwr_cb;
+static void *panel_tch_pwr_ctx;
 static enum mtk_lcm_version g_lcm_version;
 
 void mtk_panel_init(struct mtk_panel_ctx *ctx)
@@ -124,6 +127,42 @@ int mtk_panel_tch_oem_reset(int mode)
 	return ret;
 }
 EXPORT_SYMBOL(mtk_panel_tch_oem_reset);
+
+int mtk_panel_tch_power_reg(panel_tch_power_cb cb, void *ctx)
+{
+	mutex_lock(&panel_tch_power_lock);
+	if (!cb) {
+		if (!ctx || panel_tch_pwr_ctx == ctx) {
+			panel_tch_pwr_cb = NULL;
+			panel_tch_pwr_ctx = NULL;
+		}
+		mutex_unlock(&panel_tch_power_lock);
+		return 0;
+	}
+	if (panel_tch_pwr_cb && panel_tch_pwr_ctx != ctx) {
+		mutex_unlock(&panel_tch_power_lock);
+		return -EEXIST;
+	}
+	panel_tch_pwr_cb = cb;
+	panel_tch_pwr_ctx = ctx;
+	mutex_unlock(&panel_tch_power_lock);
+
+	return 0;
+}
+EXPORT_SYMBOL(mtk_panel_tch_power_reg);
+
+int mtk_panel_tch_power_notify(enum mtk_panel_tch_power_event event)
+{
+	int ret = 0;
+
+	mutex_lock(&panel_tch_power_lock);
+	if (panel_tch_pwr_cb)
+		ret = panel_tch_pwr_cb(panel_tch_pwr_ctx, event);
+	mutex_unlock(&panel_tch_power_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL(mtk_panel_tch_power_notify);
 
 int mtk_panel_detach(struct mtk_panel_ctx *ctx)
 {

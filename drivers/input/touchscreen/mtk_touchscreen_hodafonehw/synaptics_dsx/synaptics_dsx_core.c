@@ -65,7 +65,7 @@ ctp {
 #include "synaptics_dsx_core.h"
 #include "synaptics_dsx_fw_update.h"
 #include <linux/regulator/consumer.h>
-#if IS_ENABLED(CONFIG_DRM_MEDIATEK_V2)
+#if IS_ENABLED(CONFIG_DRM_MEDIATEK) && IS_ENABLED(CONFIG_DRM_MEDIATEK_V2)
 #include "mtk_panel_ext.h"
 #else
 #define MTK_PANEL_OEM_RST_LOW		0
@@ -194,12 +194,18 @@ static int synaptics_rmi4_irq_enable(struct synaptics_rmi4_data *rmi4_data,
 
 static int __maybe_unused synaptics_rmi4_panel_oem_reset(int mode)
 {
-#if IS_ENABLED(CONFIG_DRM_MEDIATEK_V2)
+#if IS_ENABLED(CONFIG_DRM_MEDIATEK) && IS_ENABLED(CONFIG_DRM_MEDIATEK_V2)
 	return mtk_panel_tch_oem_reset(mode);
 #else
 	return -ENODEV;
 #endif
 }
+
+#if defined(CONFIG_PM) && IS_ENABLED(CONFIG_DRM_MEDIATEK) && \
+	IS_ENABLED(CONFIG_DRM_MEDIATEK_V2)
+static int synaptics_rmi4_panel_power_cb(void *ctx,
+		enum mtk_panel_tch_power_event event);
+#endif
 
 static int synaptics_rmi4_wait_pm_resume(struct synaptics_rmi4_data *rmi4_data,
 		unsigned int timeout_ms)
@@ -1457,6 +1463,9 @@ static int synaptics_rmi4_apply_gesture_state(
 	mutex_lock(&rmi4_data->input_dev->mutex);
 
 #ifdef CONFIG_PM
+	if (rmi4_data->panel_cold_powered_down)
+		goto out_unlock;
+
 	is_suspended = rmi4_data->suspend && !rmi4_data->stay_awake;
 	effective = synaptics_rmi4_is_gesture_effective(rmi4_data);
 
@@ -4342,6 +4351,7 @@ static int synaptics_rmi4_reset_device(struct synaptics_rmi4_data *rmi4_data)
 	mutex_lock(&rmi4_data->input_dev->mutex);
 	if (READ_ONCE(rmi4_data->shutting_down) || rmi4_data->suspend ||
 			rmi4_data->pwr_reg_disabled ||
+			rmi4_data->panel_cold_powered_down ||
 			synaptics_rmi4_wait_pm_resume(rmi4_data, 1500) < 0) {
 		mutex_unlock(&rmi4_data->input_dev->mutex);
 		return -EBUSY;
@@ -4734,6 +4744,14 @@ static int synaptics_rmi4_probe(struct platform_device *pdev)
 	synaptics_rmi4_fw_update_module_init(rmi4_data);
 #endif
 
+#if defined(CONFIG_PM) && IS_ENABLED(CONFIG_DRM_MEDIATEK) && \
+	IS_ENABLED(CONFIG_DRM_MEDIATEK_V2)
+	if (!bdata->touchpad && rmi4_data->oem_tddi_lpwg &&
+			mtk_panel_tch_power_reg(synaptics_rmi4_panel_power_cb,
+					rmi4_data) == 0)
+		rmi4_data->panel_power_cb_registered = true;
+#endif
+
 	mutex_lock(&g_tpd_cb_mutex);
 	g_rmi4_data = rmi4_data;
 	mutex_unlock(&g_tpd_cb_mutex);
@@ -4808,6 +4826,14 @@ static int synaptics_rmi4_remove(struct platform_device *pdev)
 	if (g_rmi4_data == rmi4_data)
 		g_rmi4_data = NULL;
 	mutex_unlock(&g_tpd_cb_mutex);
+
+#if defined(CONFIG_PM) && IS_ENABLED(CONFIG_DRM_MEDIATEK) && \
+	IS_ENABLED(CONFIG_DRM_MEDIATEK_V2)
+	if (rmi4_data->panel_power_cb_registered) {
+		mtk_panel_tch_power_reg(NULL, NULL);
+		rmi4_data->panel_power_cb_registered = false;
+	}
+#endif
 
 #ifdef CONFIG_TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE
 	synaptics_rmi4_fw_update_module_remove(rmi4_data);
@@ -5432,12 +5458,46 @@ static int synaptics_rmi4_suspend(struct device *dev)
 	if (rmi4_data->stay_awake)
 		goto exit;
 
+	if (rmi4_data->panel_cold_powered_down) {
+		const struct synaptics_dsx_board_data *bdata =
+				rmi4_data->hw_if->board_data;
+
+		/*
+		 * Touch is still marked cold-powered-down after an aborted or
+		 * PM-timeout cold recovery: keep TP_RST asserted low, do NOT
+		 * pull shared power_gpio (GPIO 27) low because panel bias
+		 * rails (GPIO 157/158) and MIPI DSI may still be active until
+		 * mtk_output_dsi_disable() runs, avoid I2C traffic, clear
+		 * stale LPWG state, and let synaptics_rmi4_resume() restore
+		 * touch cleanly on next wake.
+		 */
+		if (bdata->reset_gpio >= 0)
+			gpio_set_value(bdata->reset_gpio,
+					bdata->reset_on_state);
+		mutex_lock(&rmi4_data->rmi4_report_mutex);
+		WRITE_ONCE(rmi4_data->lp_handoff_hold, false);
+		rmi4_data->lp_handoff_had_finger = false;
+		rmi4_data->lp_handoff_fast_commit = false;
+		synaptics_rmi4_reset_lpwg_state_locked(rmi4_data);
+		WRITE_ONCE(rmi4_data->lp_gesture_active, false);
+		WRITE_ONCE(rmi4_data->oem_lpwg_armed, false);
+		rmi4_data->oem_lpwg_exited_early = false;
+		rmi4_data->oem_lpwg_pending = false;
+		WRITE_ONCE(rmi4_data->enable_wakeup_gesture, false);
+		WRITE_ONCE(rmi4_data->suspend, true);
+		mutex_unlock(&rmi4_data->rmi4_report_mutex);
+		synaptics_rmi4_free_fingers(rmi4_data);
+		goto exit;
+	}
+
 	was_dt2w = READ_ONCE(rmi4_data->enable_wakeup_gesture);
 	if (rmi4_data->suspend) {
 		if (!rmi4_data->oem_lpwg_exited_early &&
 				!rmi4_data->lp_gesture_active &&
 				!rmi4_data->oem_lpwg_armed &&
-				!was_dt2w)
+				!was_dt2w &&
+				(rmi4_data->sensor_sleep ||
+				 rmi4_data->pwr_reg_disabled))
 			goto exit;
 		aborted_early_resume = true;
 	}
@@ -5605,6 +5665,7 @@ static int synaptics_rmi4_suspend_post(struct device *dev)
 
 	mutex_lock(&rmi4_data->input_dev->mutex);
 	if (!rmi4_data->suspend || rmi4_data->stay_awake ||
+			rmi4_data->panel_cold_powered_down ||
 			!rmi4_data->oem_lpwg_pending) {
 		mutex_unlock(&rmi4_data->input_dev->mutex);
 		return 0;
@@ -5640,7 +5701,8 @@ static int synaptics_rmi4_resume_early(struct device *dev)
 		return 0;
 
 	mutex_lock(&rmi4_data->input_dev->mutex);
-	if (!READ_ONCE(rmi4_data->oem_lpwg_armed)) {
+	if (!READ_ONCE(rmi4_data->oem_lpwg_armed) ||
+			rmi4_data->panel_cold_powered_down) {
 		mutex_unlock(&rmi4_data->input_dev->mutex);
 		return 0;
 	}
@@ -5713,6 +5775,10 @@ static int synaptics_rmi4_resume(struct device *dev)
 
 	mutex_lock(&rmi4_data->input_dev->mutex);
 
+	if (READ_ONCE(rmi4_data->shutting_down) ||
+			system_state != SYSTEM_RUNNING)
+		goto exit;
+
 	if (!rmi4_data->suspend)
 		goto exit;
 
@@ -5723,6 +5789,45 @@ static int synaptics_rmi4_resume(struct device *dev)
 
 	if (synaptics_rmi4_wait_pm_resume(rmi4_data, 1500) < 0)
 		goto exit;
+
+	if (READ_ONCE(rmi4_data->shutting_down) ||
+			system_state != SYSTEM_RUNNING)
+		goto exit;
+
+	if (rmi4_data->panel_cold_powered_down) {
+		if (!rmi4_data->panel_cold_rail_on ||
+				!rmi4_data->panel_cold_pwr_up_deferred) {
+			/*
+			 * Either panel rails (GPIO 157/158) and shared VDDIO
+			 * (GPIO 27) are still off, or a cold power-cycle is
+			 * actively in progress before MTK_PANEL_TCH_PWR_UP:
+			 * never release TP_RST or touch I2C here. Only finish
+			 * deferred touch bring-up after MTK_PANEL_TCH_PWR_UP
+			 * has explicitly deferred due to PM resume timeout.
+			 */
+			dev_warn(dev,
+					"%s: deferring touch resume during cold power-down (rail_on=%d deferred=%d)\n",
+					__func__,
+					rmi4_data->panel_cold_rail_on ? 1 : 0,
+					rmi4_data->panel_cold_pwr_up_deferred ? 1 : 0);
+			goto exit;
+		}
+		if (bdata->reset_gpio >= 0) {
+			gpio_set_value(bdata->reset_gpio,
+					bdata->reset_on_state);
+			msleep(20);
+			gpio_set_value(bdata->reset_gpio,
+					!bdata->reset_on_state);
+			msleep(bdata->reset_delay_ms);
+		}
+		synaptics_rmi4_invalidate_page(rmi4_data);
+		if (rmi4_data->hw_if->ui_hw_init)
+			rmi4_data->hw_if->ui_hw_init(rmi4_data);
+		rmi4_data->panel_cold_rail_on = false;
+		rmi4_data->panel_cold_pwr_up_deferred = false;
+		rmi4_data->panel_cold_powered_down = false;
+		synaptics_rmi4_reinit_device(rmi4_data);
+	}
 
 	if (bdata->reset_gpio >= 0)
 		gpio_set_value(bdata->reset_gpio, !bdata->reset_on_state);
@@ -5893,6 +5998,213 @@ static const struct dev_pm_ops synaptics_rmi4_dev_pm_ops = {
 	.suspend = synaptics_rmi4_suspend,
 	.resume  = synaptics_rmi4_resume,
 };
+
+#if IS_ENABLED(CONFIG_DRM_MEDIATEK) && IS_ENABLED(CONFIG_DRM_MEDIATEK_V2)
+static int synaptics_rmi4_panel_power_cb(void *ctx,
+		enum mtk_panel_tch_power_event event)
+{
+	struct synaptics_rmi4_data *rmi4_data = ctx;
+	const struct synaptics_dsx_board_data *bdata;
+	int retval = 0;
+
+	if (!rmi4_data || !rmi4_data->input_dev || !rmi4_data->hw_if ||
+			!rmi4_data->hw_if->board_data)
+		return -ENODEV;
+
+	bdata = rmi4_data->hw_if->board_data;
+	if (bdata->touchpad || !rmi4_data->oem_tddi_lpwg)
+		return 0;
+
+	if (event == MTK_PANEL_TCH_SHUTDOWN_QUIESCE)
+		WRITE_ONCE(rmi4_data->shutting_down, true);
+
+	cancel_delayed_work_sync(&rmi4_data->lp_handoff_work);
+
+	mutex_lock(&rmi4_data->input_dev->mutex);
+	cancel_delayed_work(&rmi4_data->lp_handoff_work);
+
+	switch (event) {
+	case MTK_PANEL_TCH_QUIESCE:
+		if (rmi4_data->stay_awake) {
+			dev_warn(rmi4_data->pdev->dev.parent,
+					"%s: stay_awake active (fw update), rejecting quiesce\n",
+					__func__);
+			retval = -EBUSY;
+			break;
+		}
+		fallthrough;
+	case MTK_PANEL_TCH_SHUTDOWN_QUIESCE:
+		mutex_lock(&rmi4_data->rmi4_irq_mutex);
+		if (rmi4_data->irq_wake_enabled) {
+			disable_irq_wake(rmi4_data->irq);
+			rmi4_data->irq_wake_enabled = false;
+		}
+		mutex_unlock(&rmi4_data->rmi4_irq_mutex);
+
+		synaptics_rmi4_irq_enable(rmi4_data, false, false);
+		cancel_work_sync(&rmi4_data->irq_work);
+
+		if (!rmi4_data->suspend)
+			synaptics_rmi4_free_fingers(rmi4_data);
+
+		mutex_lock(&rmi4_data->rmi4_report_mutex);
+		WRITE_ONCE(rmi4_data->lp_handoff_hold, false);
+		rmi4_data->lp_handoff_had_finger = false;
+		rmi4_data->lp_handoff_fast_commit = false;
+		synaptics_rmi4_reset_lpwg_state_locked(rmi4_data);
+		WRITE_ONCE(rmi4_data->lp_gesture_active, false);
+		WRITE_ONCE(rmi4_data->oem_lpwg_armed, false);
+		rmi4_data->oem_lpwg_exited_early = false;
+		rmi4_data->oem_lpwg_pending = false;
+		mutex_unlock(&rmi4_data->rmi4_report_mutex);
+
+		/*
+		 * Assert TP_RST low while keeping shared GPIO 27 HIGH until
+		 * panel bias rails (GPIO 158/157) are turned off first.
+		 */
+		if (bdata->reset_gpio >= 0)
+			gpio_set_value(bdata->reset_gpio,
+					bdata->reset_on_state);
+		synaptics_rmi4_invalidate_page(rmi4_data);
+		rmi4_data->sensor_sleep = false;
+		if (!rmi4_data->panel_cold_powered_down)
+			rmi4_data->panel_cold_rail_on = true;
+		rmi4_data->panel_cold_pwr_up_deferred = false;
+		rmi4_data->panel_cold_powered_down = true;
+		if (event == MTK_PANEL_TCH_SHUTDOWN_QUIESCE)
+			rmi4_data->shutdown_quiesced = true;
+		dev_info(rmi4_data->pdev->dev.parent,
+				"%s: touch quiesced (event=%d suspend=%d TP_RST=0)\n",
+				__func__, event, rmi4_data->suspend ? 1 : 0);
+		break;
+
+	case MTK_PANEL_TCH_RAIL_OFF:
+		if (bdata->reset_gpio >= 0)
+			gpio_set_value(bdata->reset_gpio,
+					bdata->reset_on_state);
+		if (bdata->power_gpio >= 0)
+			gpio_set_value(bdata->power_gpio,
+					!bdata->power_on_state);
+		if (rmi4_data->pwr_reg && !rmi4_data->pwr_reg_disabled) {
+			regulator_disable(rmi4_data->pwr_reg);
+			rmi4_data->pwr_reg_disabled = true;
+		}
+		rmi4_data->panel_cold_rail_on = false;
+		rmi4_data->panel_cold_pwr_up_deferred = false;
+		rmi4_data->panel_cold_powered_down = true;
+		dev_info(rmi4_data->pdev->dev.parent,
+				"%s: shared touch/panel rail powered off\n",
+				__func__);
+		break;
+
+	case MTK_PANEL_TCH_RAIL_ON:
+		if (!rmi4_data->panel_cold_powered_down)
+			break;
+		if (READ_ONCE(rmi4_data->shutting_down)) {
+			retval = -ESHUTDOWN;
+			break;
+		}
+		if (bdata->reset_gpio >= 0)
+			gpio_set_value(bdata->reset_gpio,
+					bdata->reset_on_state);
+		rmi4_data->panel_cold_pwr_up_deferred = false;
+		if (rmi4_data->panel_cold_rail_on)
+			break;
+		if (rmi4_data->pwr_reg && rmi4_data->pwr_reg_disabled) {
+			retval = regulator_enable(rmi4_data->pwr_reg);
+			if (retval < 0) {
+				dev_err(rmi4_data->pdev->dev.parent,
+						"%s: Failed to re-enable pwr_reg (%d)\n",
+						__func__, retval);
+				break;
+			}
+			rmi4_data->pwr_reg_disabled = false;
+			msleep(bdata->power_delay_ms);
+		}
+		if (bdata->power_gpio >= 0) {
+			gpio_set_value(bdata->power_gpio,
+					bdata->power_on_state);
+			msleep(bdata->power_delay_ms);
+		}
+		rmi4_data->panel_cold_rail_on = true;
+		dev_info(rmi4_data->pdev->dev.parent,
+				"%s: shared touch/panel rail re-enabled (TP_RST held low)\n",
+				__func__);
+		break;
+
+	case MTK_PANEL_TCH_PWR_UP:
+		if (!rmi4_data->panel_cold_powered_down)
+			break;
+		if (READ_ONCE(rmi4_data->shutting_down)) {
+			dev_info(rmi4_data->pdev->dev.parent,
+					"%s: skipping touch power-up during shutdown\n",
+					__func__);
+			break;
+		}
+		if (synaptics_rmi4_wait_pm_resume(rmi4_data, 1500) < 0) {
+			rmi4_data->panel_cold_pwr_up_deferred = true;
+			retval = -ETIMEDOUT;
+			dev_warn(rmi4_data->pdev->dev.parent,
+					"%s: PM resume timed out, keeping TP_RST low\n",
+					__func__);
+			break;
+		}
+		if (!rmi4_data->panel_cold_rail_on) {
+			if (rmi4_data->pwr_reg && rmi4_data->pwr_reg_disabled) {
+				retval = regulator_enable(rmi4_data->pwr_reg);
+				if (retval < 0) {
+					dev_err(rmi4_data->pdev->dev.parent,
+							"%s: Failed to re-enable pwr_reg (%d)\n",
+							__func__, retval);
+					break;
+				}
+				rmi4_data->pwr_reg_disabled = false;
+				msleep(bdata->power_delay_ms);
+			}
+			if (bdata->power_gpio >= 0) {
+				gpio_set_value(bdata->power_gpio,
+						bdata->power_on_state);
+				msleep(bdata->power_delay_ms);
+			}
+			rmi4_data->panel_cold_rail_on = true;
+		}
+		if (bdata->reset_gpio >= 0) {
+			gpio_set_value(bdata->reset_gpio,
+					!bdata->reset_on_state);
+			msleep(bdata->reset_delay_ms);
+		}
+		synaptics_rmi4_invalidate_page(rmi4_data);
+		if (rmi4_data->hw_if->ui_hw_init)
+			rmi4_data->hw_if->ui_hw_init(rmi4_data);
+
+		rmi4_data->panel_cold_rail_on = false;
+		rmi4_data->panel_cold_pwr_up_deferred = false;
+		rmi4_data->panel_cold_powered_down = false;
+		retval = synaptics_rmi4_reinit_device(rmi4_data);
+		if (retval < 0) {
+			dev_warn(rmi4_data->pdev->dev.parent,
+					"%s: touch reinit after cold recovery failed (%d)\n",
+					__func__, retval);
+		}
+		if (!rmi4_data->suspend) {
+			synaptics_rmi4_sensor_wake(rmi4_data);
+			synaptics_rmi4_irq_enable(rmi4_data, true, false);
+			synaptics_rmi4_drain_attn(rmi4_data);
+		}
+		dev_info(rmi4_data->pdev->dev.parent,
+				"%s: touch restored after cold recovery (suspend=%d ret=%d)\n",
+				__func__, rmi4_data->suspend ? 1 : 0, retval);
+		break;
+
+	default:
+		retval = -EINVAL;
+		break;
+	}
+
+	mutex_unlock(&rmi4_data->input_dev->mutex);
+	return retval;
+}
+#endif
 #endif
 
 static void synaptics_rmi4_prepare_shutdown(
@@ -5926,6 +6238,12 @@ static void synaptics_rmi4_prepare_shutdown(
 #ifdef CONFIG_PM
 	mutex_lock(&rmi4_data->standby_ctrl_mutex);
 	mutex_lock(&rmi4_data->input_dev->mutex);
+
+	if (rmi4_data->shutdown_quiesced ||
+			rmi4_data->panel_cold_powered_down) {
+		rmi4_data->shutdown_quiesced = true;
+		goto out_unlock;
+	}
 
 	cancel_delayed_work(&rmi4_data->lp_handoff_work);
 	was_pending = rmi4_data->oem_lpwg_pending;
@@ -6036,8 +6354,47 @@ static void synaptics_rmi4_prepare_shutdown(
 			rmi4_data->pwr_reg && !rmi4_data->pwr_reg_disabled) {
 		regulator_disable(rmi4_data->pwr_reg);
 		rmi4_data->pwr_reg_disabled = true;
+	} else if (!was_suspended) {
+		/*
+		 * Awake reboot/shutdown: quiesce S3320T (disable IRQ/wake,
+		 * cancel irq_work, enter F01 sleep, free fingers) before
+		 * mtk_drm_shutdown() -> lcm_unprepare() / lcm_shutdown_rails()
+		 * runs. Leave GPIO 27/152 cut to lcm_shutdown_rails() AFTER
+		 * DSI D-PHY powers off and GPIO 158/157 drop.
+		 */
+		mutex_lock(&rmi4_data->rmi4_irq_mutex);
+		if (rmi4_data->irq_wake_enabled) {
+			disable_irq_wake(rmi4_data->irq);
+			rmi4_data->irq_wake_enabled = false;
+		}
+		mutex_unlock(&rmi4_data->rmi4_irq_mutex);
+
+		synaptics_rmi4_irq_enable(rmi4_data, false, false);
+		cancel_work_sync(&rmi4_data->irq_work);
+
+		if (!rmi4_data->pwr_reg_disabled && !rmi4_data->sensor_sleep &&
+				synaptics_rmi4_wait_pm_resume(rmi4_data,
+						1500) == 0) {
+			synaptics_rmi4_sensor_sleep(rmi4_data);
+		}
+		synaptics_rmi4_free_fingers(rmi4_data);
+
+		mutex_lock(&rmi4_data->rmi4_report_mutex);
+		WRITE_ONCE(rmi4_data->lp_handoff_hold, false);
+		rmi4_data->lp_handoff_had_finger = false;
+		rmi4_data->lp_handoff_fast_commit = false;
+		synaptics_rmi4_reset_lpwg_state_locked(rmi4_data);
+		WRITE_ONCE(rmi4_data->lp_gesture_active, false);
+		rmi4_data->oem_lpwg_exited_early = false;
+		mutex_unlock(&rmi4_data->rmi4_report_mutex);
+
+		dev_info(rmi4_data->pdev->dev.parent,
+				"S3320T touch quiesced for awake %s\n", reason);
 	}
 
+	rmi4_data->shutdown_quiesced = true;
+
+out_unlock:
 	mutex_unlock(&rmi4_data->input_dev->mutex);
 	mutex_unlock(&rmi4_data->standby_ctrl_mutex);
 #endif

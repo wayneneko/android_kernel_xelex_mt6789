@@ -6787,6 +6787,9 @@ static void mtk_drm_shutdown(struct platform_device *pdev)
 	if (drm) {
 		DDPMSG("%s\n", __func__);
 		drm_atomic_helper_shutdown(drm);
+		if (private->ddp_comp[DDP_COMPONENT_DSI0])
+			mtk_dsi_shutdown_panel_rails(
+				private->ddp_comp[DDP_COMPONENT_DSI0]);
 	}
 }
 
