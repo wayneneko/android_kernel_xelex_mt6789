@@ -3972,18 +3972,51 @@ void mtk_drm_suspend_release_present_fence(struct device *dev,
 					   unsigned int index)
 {
 	struct mtk_drm_private *private = dev_get_drvdata(dev);
+	struct mtk_fence_info *l_info;
+	unsigned int session_id, fence_idx;
+	int tl;
 
-	mtk_release_present_fence(private->session_id[index],
-				  atomic_read(&private->crtc_present[index]), 0);
+	if (!private || index >= MAX_CRTC)
+		return;
+
+	session_id = private->session_id[index];
+	tl = mtk_fence_get_present_timeline_id(session_id);
+	if (tl < 0)
+		return;
+	l_info = mtk_fence_get_layer_info(session_id, (unsigned int)tl);
+	if (!l_info)
+		return;
+
+	mutex_lock(&l_info->sync_lock);
+	fence_idx = (unsigned int)atomic_read(&private->crtc_present[index]);
+	mtk_drm_advance_rel_present(private, index, fence_idx);
+	mtk_release_present_fence_locked(l_info, session_id, fence_idx, 0);
+	mutex_unlock(&l_info->sync_lock);
 }
 
 void mtk_drm_suspend_release_sf_present_fence(struct device *dev,
 					      unsigned int index)
 {
 	struct mtk_drm_private *private = dev_get_drvdata(dev);
+	struct mtk_fence_info *l_info;
+	unsigned int session_id, fence_idx;
+	int tl;
 
-	mtk_release_sf_present_fence(private->session_id[index],
-			atomic_read(&private->crtc_sf_present[index]));
+	if (!private || index >= MAX_CRTC)
+		return;
+
+	session_id = private->session_id[index];
+	tl = mtk_fence_get_sf_present_timeline_id(session_id);
+	if (tl < 0)
+		return;
+	l_info = mtk_fence_get_layer_info(session_id, (unsigned int)tl);
+	if (!l_info)
+		return;
+
+	mutex_lock(&l_info->sync_lock);
+	fence_idx = (unsigned int)atomic_read(&private->crtc_sf_present[index]);
+	mtk_release_sf_present_fence_locked(l_info, session_id, fence_idx);
+	mutex_unlock(&l_info->sync_lock);
 }
 
 int mtk_drm_suspend_release_fence(struct device *dev)

@@ -586,6 +586,9 @@ static int mtk_drm_esd_recover(struct drm_crtc *crtc)
 
 	mtk_crtc_hw_block_ready(crtc);
 	if (mtk_crtc_is_frame_trigger_mode(crtc)) {
+		bool tracked;
+		int flush_ret;
+
 		cmdq_pkt_set_event(cmdq_handle,
 			mtk_crtc->gce_obj.event[EVENT_STREAM_DIRTY]);
 		cmdq_pkt_set_event(cmdq_handle,
@@ -593,7 +596,10 @@ static int mtk_drm_esd_recover(struct drm_crtc *crtc)
 		cmdq_pkt_set_event(cmdq_handle,
 			mtk_crtc->gce_obj.event[EVENT_ESD_EOF]);
 
-		cmdq_pkt_flush(cmdq_handle);
+		tracked = mtk_crtc_p26_track_dirty_begin(mtk_crtc);
+		flush_ret = cmdq_pkt_flush(cmdq_handle);
+		mtk_crtc_p26_track_dirty_end(mtk_crtc, tracked,
+					     flush_ret >= 0);
 	}
 	mtk_drm_idlemgr_kick(__func__, &mtk_crtc->base, 0);
 	CRTC_MMP_MARK(drm_crtc_index(crtc), esd_recovery, 0, 5);

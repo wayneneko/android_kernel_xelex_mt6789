@@ -555,8 +555,10 @@ static int mtk_drm_idlemgr_monitor_thread(void *data)
 		}
 
 		if (mtk_crtc_is_frame_trigger_mode(crtc) &&
-				atomic_read(&priv->crtc_rel_present[crtc_id]) <
-				atomic_read(&priv->crtc_present[crtc_id])) {
+		    crtc_id >= 0 && crtc_id < MAX_CRTC &&
+		    (s32)((u32)atomic_read(&priv->crtc_present[crtc_id]) -
+			  (u32)atomic_read(&priv->crtc_rel_present[crtc_id])) >
+		    0) {
 			DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
 			continue;
 		}
@@ -607,6 +609,14 @@ static int mtk_drm_idlemgr_monitor_thread(void *data)
 				DDPINFO("[LP] enter idle\n");
 				mtk_drm_idlemgr_enter_idle_nolock(crtc);
 				idlemgr_ctx->is_idle = 1;
+				if (mtk_dsi_is_p26_cmd_crtc(crtc) &&
+				    vblank &&
+				    atomic_read(&vblank->refcount) > 0) {
+					atomic_set(&mtk_crtc->vblank_enable_task_active,
+						   1);
+					wake_up_interruptible(
+						&mtk_crtc->vblank_enable_wq);
+				}
 			} else {
 				idlemgr_ctx->idlemgr_last_kick_time =
 					sched_clock();
@@ -759,14 +769,28 @@ static void mtk_drm_idlemgr_disable_crtc(struct drm_crtc *crtc)
 	mtk_crtc_ddp_unprepare(mtk_crtc);
 
 	/*
-	 * Keep DRM vblank inmodeset=0 on primary Command-Mode idle so HWC
+	 * Keep DRM vblank inmodeset=0 on P26 Command-Mode idle so HWC
 	 * waitNextVsync (drm_vblank_get) never fails with -EINVAL (-1) and
 	 * can trigger enable_vblank -> vblank_enable_task to wake idlemgr.
+	 * Do not emit a spurious random-phase mtk_crtc_vblank_irq() here, and
+	 * synchronously expire DRM's 5000 ms vblank disable_timer when no
+	 * vblank references remain so <5 s idle wakeups invoke enable_vblank
+	 * with zero TIMER_SOFTIRQ race window.
 	 */
-	if (!(crtc_id == 0 && mtk_crtc_is_frame_trigger_mode(crtc)))
+	if (!mtk_dsi_is_p26_cmd_crtc(crtc)) {
 		drm_crtc_vblank_off(crtc);
+		mtk_crtc_vblank_irq(&mtk_crtc->base);
+	} else if (crtc->dev && crtc_id < crtc->dev->num_crtcs) {
+		struct drm_vblank_crtc *vblank = &crtc->dev->vblank[crtc_id];
 
-	mtk_crtc_vblank_irq(&mtk_crtc->base);
+		if (atomic_read(&vblank->refcount) == 0 &&
+		    READ_ONCE(vblank->enabled)) {
+			if (del_timer_sync(&vblank->disable_timer) &&
+			    vblank->disable_timer.function)
+				vblank->disable_timer.function(
+					&vblank->disable_timer);
+		}
+	}
 	mtk_gce_backup_slot_save(mtk_crtc, __func__);
 	/* 8. power off MTCMOS */
 	mtk_drm_top_clk_disable_unprepare(crtc->dev);
@@ -876,7 +900,7 @@ static void mtk_drm_idlemgr_enable_crtc(struct drm_crtc *crtc)
 				&en);
 
 	/* 11. set vblank */
-	if (!(crtc_id == 0 && mtk_crtc_is_frame_trigger_mode(crtc)))
+	if (!mtk_dsi_is_p26_cmd_crtc(crtc))
 		drm_crtc_vblank_on(crtc);
 
 	/* 12. enable fake vsync if need */

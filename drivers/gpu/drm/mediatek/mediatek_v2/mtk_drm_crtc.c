@@ -819,11 +819,11 @@ static int mtk_crtc_enable_vblank_thread(void *data)
 			mtk_crtc->vblank_enable_wq,
 			atomic_read(&mtk_crtc->vblank_enable_task_active));
 
+		atomic_set(&mtk_crtc->vblank_enable_task_active, 0);
 		DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);
 		if (mtk_crtc->enabled)
 			mtk_drm_idlemgr_kick(__func__, &mtk_crtc->base, 0);
 		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
-		atomic_set(&mtk_crtc->vblank_enable_task_active, 0);
 
 		if (kthread_should_stop()) {
 			DDPPR_ERR("%s stopped\n", __func__);
@@ -1263,6 +1263,8 @@ void mtk_drm_crtc_disable_vblank(struct drm_crtc *crtc)
 	DDPINFO("%s\n", __func__);
 
 	mtk_crtc->vblank_en = 0;
+	if (mtk_dsi_is_p26_cmd_crtc(&mtk_crtc->base))
+		mtk_dsi_cmd_vsync_on_vblank_disable(&mtk_crtc->base);
 
 	CRTC_MMP_MARK(pipe, disable_vblank, (unsigned long)comp,
 			(unsigned long)&mtk_crtc->base);
@@ -3871,8 +3873,12 @@ static void mtk_crtc_release_lye_idx(struct drm_crtc *crtc)
 bool mtk_crtc_with_trigger_loop(struct drm_crtc *crtc)
 {
 #ifndef DRM_CMDQ_DISABLE
-	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
+	struct mtk_drm_crtc *mtk_crtc;
 
+	if (!crtc)
+		return false;
+
+	mtk_crtc = to_mtk_crtc(crtc);
 	if (mtk_crtc->gce_obj.client[CLIENT_TRIG_LOOP])
 		return true;
 #endif
@@ -3893,10 +3899,14 @@ bool mtk_crtc_with_sodi_loop(struct drm_crtc *crtc)
 
 bool mtk_crtc_with_event_loop(struct drm_crtc *crtc)
 {
-	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
-	struct mtk_drm_private *priv = NULL;
+	struct mtk_drm_crtc *mtk_crtc;
+	struct mtk_drm_private *priv;
 
-	priv = mtk_crtc->base.dev->dev_private;
+	if (!crtc || !crtc->dev || !crtc->dev->dev_private)
+		return false;
+
+	mtk_crtc = to_mtk_crtc(crtc);
+	priv = crtc->dev->dev_private;
 
 	if (!mtk_drm_helper_get_opt(priv->helper_opt, MTK_DRM_OPT_PRE_TE))
 		return false;
@@ -4370,21 +4380,38 @@ void mtk_crtc_dc_prim_path_update(struct drm_crtc *crtc)
 
 	/* support DC with color matrix no more */
 	/* mtk_crtc_dc_config_color_matrix(crtc, cmdq_handle);*/
-	if (mtk_crtc_is_frame_trigger_mode(&mtk_crtc->base)) {
-		if (mtk_crtc_with_trigger_loop(&mtk_crtc->base) &&
-		    !IS_ERR_OR_NULL(mtk_crtc->trig_loop_cmdq_handle))
-			cmdq_pkt_clear_event(cmdq_handle,
-					     mtk_crtc->gce_obj.event[EVENT_STREAM_EOF]);
-		if (!mtk_crtc_with_trigger_loop(&mtk_crtc->base) ||
-		    !IS_ERR_OR_NULL(mtk_crtc->trig_loop_cmdq_handle))
-			cmdq_pkt_set_event(cmdq_handle,
-					   mtk_crtc->gce_obj.event[EVENT_STREAM_DIRTY]);
-	}
+	{
+		bool trig_on = false;
+		bool tracked = false;
+		int flush_ret;
 
-	cb_data->crtc = crtc;
-	cb_data->cmdq_handle = cmdq_handle;
-	if (cmdq_pkt_flush_threaded(cmdq_handle, sub_cmdq_cb, cb_data) < 0)
-		DDPPR_ERR("failed to flush sub\n");
+		if (mtk_crtc_is_frame_trigger_mode(&mtk_crtc->base)) {
+			trig_on = mtk_crtc_with_trigger_loop(&mtk_crtc->base) &&
+				  !IS_ERR_OR_NULL(
+					  mtk_crtc->trig_loop_cmdq_handle);
+
+			if (trig_on)
+				cmdq_pkt_clear_event(
+					cmdq_handle,
+					mtk_crtc->gce_obj.event[EVENT_STREAM_EOF]);
+			if (!mtk_crtc_with_trigger_loop(&mtk_crtc->base) ||
+			    trig_on)
+				cmdq_pkt_set_event(
+					cmdq_handle,
+					mtk_crtc->gce_obj.event[EVENT_STREAM_DIRTY]);
+		}
+
+		cb_data->crtc = crtc;
+		cb_data->cmdq_handle = cmdq_handle;
+		if (trig_on)
+			tracked = mtk_crtc_p26_track_dirty_begin(mtk_crtc);
+		flush_ret = cmdq_pkt_flush_threaded(cmdq_handle,
+						    sub_cmdq_cb, cb_data);
+		if (flush_ret < 0)
+			DDPPR_ERR("failed to flush sub\n");
+		mtk_crtc_p26_track_dirty_end(mtk_crtc, tracked,
+					     flush_ret >= 0);
+	}
 end:
 	DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
 }
@@ -4619,6 +4646,28 @@ static ktime_t mtk_check_preset_fence_timestamp(struct drm_crtc *crtc)
 
 	return cur_time;
 }
+
+static void mtk_crtc_abort_present_fence(struct drm_crtc *crtc,
+					 unsigned int fence_idx)
+{
+	struct mtk_drm_crtc *mtk_crtc;
+	struct mtk_drm_private *priv;
+	int idx;
+
+	if (!crtc || !crtc->dev || !crtc->dev->dev_private ||
+	    fence_idx == 0 || fence_idx == (unsigned int)-1)
+		return;
+
+	idx = drm_crtc_index(crtc);
+	if (idx < 0 || idx >= MAX_CRTC)
+		return;
+
+	mtk_crtc = to_mtk_crtc(crtc);
+	priv = crtc->dev->dev_private;
+	mtk_drm_advance_rel_present(priv, (unsigned int)idx, fence_idx);
+	mtk_release_present_fence(mtk_get_session_id(crtc), fence_idx,
+				  mtk_crtc ? mtk_crtc->pf_time : 0);
+}
 #ifdef MTK_DRM_CMDQ_ASYNC
 #ifdef MTK_DRM_FB_LEAK
 static void mtk_disp_signal_fence_worker_signal(struct drm_crtc *crtc, struct cmdq_cb_data data)
@@ -4753,6 +4802,9 @@ static void ddp_cmdq_cb(struct cmdq_cb_data data)
 						fence_idx, ktime_get());
 		}
 	}
+	if (mtk_crtc && mtk_crtc_is_frame_trigger_mode(&mtk_crtc->base) &&
+	    cb_data->skip_dl_trig)
+		mtk_crtc_abort_present_fence(crtc, cb_data->pres_fence_idx);
 
 	/* for wfd latency debug */
 	if ((id == 0 || id == 2) && (priv->power_state)) {
@@ -6169,9 +6221,17 @@ void mtk_crtc_set_dirty(struct mtk_drm_crtc *mtk_crtc)
 		mtk_crtc->gce_obj.event[EVENT_STREAM_DIRTY]);
 
 	cb_data->cmdq_handle = cmdq_handle;
-	if (cmdq_pkt_flush_threaded(cmdq_handle,
-	    set_dirty_cmdq_cb, cb_data) < 0)
-		DDPPR_ERR("failed to flush set_dirty\n");
+	{
+		bool tracked = mtk_crtc_p26_track_dirty_begin(mtk_crtc);
+		int flush_ret = cmdq_pkt_flush_threaded(cmdq_handle,
+							set_dirty_cmdq_cb,
+							cb_data);
+
+		if (flush_ret < 0)
+			DDPPR_ERR("failed to flush set_dirty\n");
+		mtk_crtc_p26_track_dirty_end(mtk_crtc, tracked,
+					     flush_ret >= 0);
+	}
 }
 
 static int __mtk_check_trigger(struct mtk_drm_crtc *mtk_crtc)
@@ -9370,18 +9430,22 @@ int mtk_crtc_gce_flush(struct drm_crtc *crtc, void *gce_cb,
 	struct cmdq_client *client = mtk_crtc->gce_obj.client[CLIENT_CFG];
 	struct mtk_cmdq_cb_data *wb_cb_data;
 	bool skip_dl_trig = false;
+	bool queued_dl_dirty = false;
 
 	if (mtk_crtc_gec_flush_check(crtc) < 0)	{
-		if (cb_data) {
-			struct drm_crtc_state *crtc_state;
-			struct drm_atomic_state *atomic_state;
+		if (cb_data && cb_data != cmdq_handle) {
+			struct mtk_cmdq_cb_data *m_cb = cb_data;
+			struct drm_crtc_state *crtc_state = m_cb->state;
+			struct drm_atomic_state *atomic_state =
+				crtc_state ? crtc_state->state : NULL;
 
-			crtc_state = ((struct mtk_cmdq_cb_data *)cb_data)->state;
-			atomic_state = crtc_state->state;
-			drm_atomic_state_put(atomic_state);
+			atomic_dec_if_positive(&mtk_crtc->flush_count);
+			mtk_crtc_abort_present_fence(crtc, m_cb->pres_fence_idx);
+			if (atomic_state)
+				drm_atomic_state_put(atomic_state);
+			kfree(m_cb);
 		}
 		cmdq_pkt_destroy(cmdq_handle);
-		kfree(cb_data);
 		DDPPR_ERR("flush check failed\n");
 		return -1;
 	}
@@ -9421,16 +9485,18 @@ int mtk_crtc_gce_flush(struct drm_crtc *crtc, void *gce_cb,
 		if ((mtk_crtc->is_mml && is_from_dal) ||
 		    IS_ERR_OR_NULL(mtk_crtc->trig_loop_cmdq_handle)) {
 			/* skip trigger when racing with mml or trig loop stopped */
-			if (IS_ERR_OR_NULL(mtk_crtc->trig_loop_cmdq_handle)) {
+			skip_dl_trig = true;
+			if (IS_ERR_OR_NULL(mtk_crtc->trig_loop_cmdq_handle))
 				atomic_set(&mtk_crtc->flush_count, 0);
-				skip_dl_trig = true;
-			}
+			if (!is_from_dal && cb_data)
+				((struct mtk_cmdq_cb_data *)cb_data)->skip_dl_trig = true;
 		} else {
 			/* DL with trigger loop */
 			cmdq_pkt_clear_event(cmdq_handle,
 					mtk_crtc->gce_obj.event[EVENT_STREAM_EOF]);
 			cmdq_pkt_set_event(cmdq_handle,
 					mtk_crtc->gce_obj.event[EVENT_STREAM_DIRTY]);
+			queued_dl_dirty = true;
 		}
 
 	} else {
@@ -9461,18 +9527,35 @@ int mtk_crtc_gce_flush(struct drm_crtc *crtc, void *gce_cb,
 	}
 
 	mtk_crtc->resume_frame = false;
+	{
+		bool dirty_tracked =
+			queued_dl_dirty ?
+			mtk_crtc_p26_track_dirty_begin(mtk_crtc) : false;
+		bool flush_ok = true;
+
 #ifdef MTK_DRM_CMDQ_ASYNC
 #ifdef MTK_DRM_FB_LEAK
-	if (cmdq_pkt_flush_async(cmdq_handle,
-		gce_cb, cb_data) < 0)
+		if (cmdq_pkt_flush_async(cmdq_handle,
+			gce_cb, cb_data) < 0) {
 #else
-	if (cmdq_pkt_flush_threaded(cmdq_handle,
-		gce_cb, cb_data) < 0)
+		if (cmdq_pkt_flush_threaded(cmdq_handle,
+			gce_cb, cb_data) < 0) {
 #endif
-		DDPPR_ERR("failed to flush gce_cb\n");
+			flush_ok = false;
+			DDPPR_ERR("failed to flush gce_cb\n");
+			if (!is_from_dal && cb_data) {
+				atomic_dec_if_positive(&mtk_crtc->flush_count);
+				mtk_crtc_abort_present_fence(
+					crtc,
+					((struct mtk_cmdq_cb_data *)cb_data)->pres_fence_idx);
+			}
+		}
 #else
-	cmdq_pkt_flush(cmdq_handle);
+		if (cmdq_pkt_flush(cmdq_handle) < 0)
+			flush_ok = false;
 #endif
+		mtk_crtc_p26_track_dirty_end(mtk_crtc, dirty_tracked, flush_ok);
+	}
 
 	/* For DL write-back path */
 	/* wait WDMA frame done and disconnect immediately */
@@ -9860,6 +9943,8 @@ static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 	CRTC_MMP_EVENT_START(index, atomic_flush, (unsigned long)crtc_state,
 			(unsigned long)old_crtc_state);
 	if (mtk_crtc->ddp_mode == DDP_NO_USE) {
+		mtk_crtc_abort_present_fence(
+			crtc, state->prop_val[CRTC_PROP_PRES_FENCE_IDX]);
 		CRTC_MMP_MARK(index, atomic_flush, 0, __LINE__);
 		goto end;
 	}
@@ -9877,6 +9962,10 @@ static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 						__func__,
 						atomic_read(&mtk_crtc->flush_count),
 						retry_count);
+					atomic_dec_if_positive(&mtk_crtc->flush_count);
+					mtk_crtc_abort_present_fence(
+						crtc,
+						state->prop_val[CRTC_PROP_PRES_FENCE_IDX]);
 					CRTC_MMP_MARK(index, atomic_flush, retry_count, __LINE__);
 					goto end;
 				}
@@ -9885,9 +9974,12 @@ static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 		}
 	}
 
-	cb_data = kmalloc(sizeof(*cb_data), GFP_KERNEL);
+	cb_data = kzalloc(sizeof(*cb_data), GFP_KERNEL);
 	if (!cb_data) {
 		DDPPR_ERR("cb data creation failed\n");
+		atomic_dec_if_positive(&mtk_crtc->flush_count);
+		mtk_crtc_abort_present_fence(
+			crtc, state->prop_val[CRTC_PROP_PRES_FENCE_IDX]);
 		CRTC_MMP_MARK(index, atomic_flush, 0, __LINE__);
 		goto end;
 	}
@@ -9999,6 +10091,7 @@ static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 	if (state->prop_val[CRTC_PROP_LYE_IDX] != (unsigned int)-1)
 		cb_data->hrt_idx = state->prop_val[CRTC_PROP_LYE_IDX];
 
+	cb_data->pres_fence_idx = (unsigned int)-1;
 	if (state->prop_val[CRTC_PROP_PRES_FENCE_IDX] != (unsigned int)-1)
 		cb_data->pres_fence_idx = state->prop_val[CRTC_PROP_PRES_FENCE_IDX];
 
@@ -10277,13 +10370,20 @@ void mtk_crtc_ddp_irq(struct drm_crtc *crtc, struct mtk_ddp_comp *comp)
 	mtk_drm_finish_page_flip(mtk_crtc);
 }
 
-void mtk_crtc_vblank_irq(struct drm_crtc *crtc)
+void mtk_crtc_vblank_irq_ts(struct drm_crtc *crtc, ktime_t ktime)
 {
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	char tag_name[100] = {'\0'};
-	ktime_t ktime = ktime_get();
 
-	mtk_crtc->vblank_time = ktime_to_timespec64(ktime);
+	if (crtc->dev) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&crtc->dev->vblank_time_lock, flags);
+		mtk_crtc->vblank_time = ktime_to_timespec64(ktime);
+		spin_unlock_irqrestore(&crtc->dev->vblank_time_lock, flags);
+	} else {
+		mtk_crtc->vblank_time = ktime_to_timespec64(ktime);
+	}
 
 	sprintf(tag_name, "%d|HW_VSYNC|%lld",
 		DRM_TRACE_VSYNC_ID, ktime);
@@ -10298,7 +10398,11 @@ void mtk_crtc_vblank_irq(struct drm_crtc *crtc)
 	sprintf(tag_name, "%d|HW_VSYNC|%d",
 		DRM_TRACE_VSYNC_ID, 0);
 	mtk_drm_trace_c("%s", tag_name);
+}
 
+void mtk_crtc_vblank_irq(struct drm_crtc *crtc)
+{
+	mtk_crtc_vblank_irq_ts(crtc, ktime_get());
 }
 
 static void mtk_crtc_get_output_comp_name(struct mtk_drm_crtc *mtk_crtc,
@@ -11724,6 +11828,8 @@ int mtk_drm_crtc_getfence_ioctl(struct drm_device *dev, void *data,
 	DDPDBG("[CRTC:%d:%s]\n", crtc->base.id, crtc->name);
 
 	idx = drm_crtc_index(crtc);
+	if (idx < 0 || idx >= MAX_CRTC)
+		return -EINVAL;
 	if (!crtc->dev) {
 		DDPPR_ERR("%s:%d dev is null\n", __func__, __LINE__);
 		ret = -EFAULT;
@@ -11735,7 +11841,6 @@ int mtk_drm_crtc_getfence_ioctl(struct drm_device *dev, void *data,
 		return ret;
 	}
 	private = crtc->dev->dev_private;
-	fence_idx = atomic_read(&private->crtc_present[idx]);
 	tl = mtk_fence_get_present_timeline_id(mtk_get_session_id(crtc));
 	l_info = mtk_fence_get_layer_info(mtk_get_session_id(crtc), tl);
 	if (!l_info) {
@@ -11748,15 +11853,19 @@ int mtk_drm_crtc_getfence_ioctl(struct drm_device *dev, void *data,
 	mtk_drm_idlemgr_kick_async(crtc);
 
 	/* create fence */
+	mutex_lock(&l_info->sync_lock);
+	fence_idx = (unsigned int)atomic_read(&private->crtc_present[idx]);
 	fence.fence = MTK_INVALID_FENCE_FD;
 	fence.value = ++fence_idx;
-	atomic_inc(&private->crtc_present[idx]);
 	ret = mtk_sync_fence_create(l_info->timeline, &fence);
 	if (ret) {
 		DDPPR_ERR("%d,L%d create Fence Object failed!\n",
 			  MTK_SESSION_DEV(mtk_get_session_id(crtc)), tl);
 		ret = -EFAULT;
+	} else {
+		atomic_set(&private->crtc_present[idx], (int)fence_idx);
 	}
+	mutex_unlock(&l_info->sync_lock);
 
 	args->fence_fd = fence.fence;
 	args->fence_idx = fence.value;
@@ -11789,6 +11898,8 @@ int mtk_drm_crtc_get_sf_fence_ioctl(struct drm_device *dev, void *data,
 	DDPDBG("[CRTC:%d:%s]\n", crtc->base.id, crtc->name);
 
 	idx = drm_crtc_index(crtc);
+	if (idx < 0 || idx >= MAX_CRTC)
+		return -EINVAL;
 	if (!crtc->dev) {
 		DDPPR_ERR("%s:%d dev is null\n", __func__, __LINE__);
 		ret = -EFAULT;
@@ -11800,7 +11911,6 @@ int mtk_drm_crtc_get_sf_fence_ioctl(struct drm_device *dev, void *data,
 		return ret;
 	}
 	private = crtc->dev->dev_private;
-	fence_idx = atomic_read(&private->crtc_sf_present[idx]);
 	tl = mtk_fence_get_sf_present_timeline_id(mtk_get_session_id(crtc));
 	l_info = mtk_fence_get_layer_info(mtk_get_session_id(crtc), tl);
 	if (!l_info) {
@@ -11811,19 +11921,27 @@ int mtk_drm_crtc_get_sf_fence_ioctl(struct drm_device *dev, void *data,
 
 	if (mtk_drm_helper_get_opt(private->helper_opt, MTK_DRM_OPT_SF_PF)) {
 		/* create fence */
+		mutex_lock(&l_info->sync_lock);
+		fence_idx = (unsigned int)atomic_read(
+			&private->crtc_sf_present[idx]);
 		fence.fence = MTK_INVALID_FENCE_FD;
 		fence.value = ++fence_idx;
-		atomic_inc(&private->crtc_sf_present[idx]);
 		ret = mtk_sync_fence_create(l_info->timeline, &fence);
 		if (ret) {
 			DDPPR_ERR("%d,L%d create Fence Object failed!\n",
 				  MTK_SESSION_DEV(mtk_get_session_id(crtc)), tl);
 			ret = -EFAULT;
+		} else {
+			atomic_set(&private->crtc_sf_present[idx],
+				   (int)fence_idx);
 		}
+		mutex_unlock(&l_info->sync_lock);
 
 		args->fence_fd = fence.fence;
 		args->fence_idx = fence.value;
 	} else {
+		fence_idx = (unsigned int)atomic_read(
+			&private->crtc_sf_present[idx]);
 		args->fence_fd = MTK_INVALID_FENCE_FD;
 		args->fence_idx = fence_idx;
 	}
@@ -12163,7 +12281,13 @@ static int __mtk_crtc_composition_wb(
 			cmdq_pkt_clear_event(cmdq_handle, gce_event);
 		cmdq_pkt_wait_no_clear(cmdq_handle, gce_event);
 	}
-	cmdq_pkt_flush(cmdq_handle);
+	{
+		bool tracked = mtk_crtc_p26_track_dirty_begin(mtk_crtc);
+		int flush_ret = cmdq_pkt_flush(cmdq_handle);
+
+		mtk_crtc_p26_track_dirty_end(mtk_crtc, tracked,
+					     flush_ret >= 0);
+	}
 	cmdq_pkt_destroy(cmdq_handle);
 
 	return 0;
@@ -12242,18 +12366,32 @@ static void __mtk_crtc_prim_path_switch(struct drm_crtc *crtc,
 	mtk_crtc_config_wb_path_cmdq(crtc, cmdq_handle, next_path_idx,
 				     ddp_mode);
 
-	if (mtk_crtc_is_frame_trigger_mode(&mtk_crtc->base)) {
-		if (mtk_crtc_with_trigger_loop(crtc) &&
-		    !IS_ERR_OR_NULL(mtk_crtc->trig_loop_cmdq_handle))
-			cmdq_pkt_clear_event(cmdq_handle,
-					     mtk_crtc->gce_obj.event[EVENT_STREAM_EOF]);
-		if (!mtk_crtc_with_trigger_loop(crtc) ||
-		    !IS_ERR_OR_NULL(mtk_crtc->trig_loop_cmdq_handle))
-			cmdq_pkt_set_event(cmdq_handle,
-					   mtk_crtc->gce_obj.event[EVENT_STREAM_DIRTY]);
-	}
+	{
+		bool trig_on = false;
+		bool tracked = false;
+		int flush_ret;
 
-	cmdq_pkt_flush(cmdq_handle);
+		if (mtk_crtc_is_frame_trigger_mode(&mtk_crtc->base)) {
+			trig_on = mtk_crtc_with_trigger_loop(crtc) &&
+				  !IS_ERR_OR_NULL(
+					  mtk_crtc->trig_loop_cmdq_handle);
+
+			if (trig_on)
+				cmdq_pkt_clear_event(
+					cmdq_handle,
+					mtk_crtc->gce_obj.event[EVENT_STREAM_EOF]);
+			if (!mtk_crtc_with_trigger_loop(crtc) || trig_on)
+				cmdq_pkt_set_event(
+					cmdq_handle,
+					mtk_crtc->gce_obj.event[EVENT_STREAM_DIRTY]);
+		}
+
+		if (trig_on)
+			tracked = mtk_crtc_p26_track_dirty_begin(mtk_crtc);
+		flush_ret = cmdq_pkt_flush(cmdq_handle);
+		mtk_crtc_p26_track_dirty_end(mtk_crtc, tracked,
+					     flush_ret >= 0);
+	}
 	cmdq_pkt_destroy(cmdq_handle);
 }
 

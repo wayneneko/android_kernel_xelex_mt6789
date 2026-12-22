@@ -143,8 +143,14 @@ void mtk_release_fence(unsigned int session_id, unsigned int layer_id,
 		       int fence);
 void mtk_release_layer_fence(unsigned int session_id, unsigned int layer_id);
 int mtk_release_present_fence(unsigned int session_id, unsigned int fence_idx, ktime_t time);
+int mtk_release_present_fence_locked(struct mtk_fence_info *layer_info,
+				     unsigned int session_id,
+				     unsigned int fence_idx, ktime_t time);
 int mtk_release_sf_present_fence(unsigned int session_id,
 				 unsigned int fence_idx);
+int mtk_release_sf_present_fence_locked(struct mtk_fence_info *layer_info,
+					unsigned int session_id,
+					unsigned int fence_idx);
 int mtk_fence_get_output_timeline_id(void);
 int mtk_fence_get_interface_timeline_id(void);
 

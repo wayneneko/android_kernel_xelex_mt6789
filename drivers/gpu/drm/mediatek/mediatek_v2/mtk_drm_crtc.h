@@ -849,6 +849,8 @@ struct mtk_drm_crtc {
 
 	/* check and make sure 1 flush config per frame*/
 	atomic_t flush_count;
+	atomic_t p26_inflight_flushes;
+	atomic_t p26_dirty_seq;
 
 	atomic_t force_high_step;
 	int force_high_enabled;
@@ -890,6 +892,7 @@ struct mtk_cmdq_cb_data {
 	void __iomem *disp_mutex_reg_va;
 	void __iomem *mmlsys_reg_va;
 	bool is_mml;
+	bool skip_dl_trig;
 	unsigned int pres_fence_idx;
 	unsigned int hrt_idx;
 	struct drm_framebuffer *wb_fb;
@@ -909,6 +912,7 @@ bool mtk_crtc_get_vblank_timestamp(struct drm_crtc *crtc,
 void mtk_drm_crtc_commit(struct drm_crtc *crtc);
 void mtk_crtc_ddp_irq(struct drm_crtc *crtc, struct mtk_ddp_comp *comp);
 void mtk_crtc_vblank_irq(struct drm_crtc *crtc);
+void mtk_crtc_vblank_irq_ts(struct drm_crtc *crtc, ktime_t ktime);
 int mtk_drm_crtc_create(struct drm_device *drm_dev,
 			const struct mtk_crtc_path_data *path_data);
 void mtk_drm_crtc_plane_update(struct drm_crtc *crtc, struct drm_plane *plane,
@@ -1023,9 +1027,41 @@ unsigned int mtk_drm_primary_display_get_debug_state(
 bool mtk_crtc_with_trigger_loop(struct drm_crtc *crtc);
 void mtk_crtc_stop_trig_loop(struct drm_crtc *crtc);
 void mtk_crtc_start_trig_loop(struct drm_crtc *crtc);
+
+static inline bool mtk_crtc_p26_track_dirty_begin(struct mtk_drm_crtc *mtk_crtc)
+{
+	if (!mtk_crtc ||
+	    !mtk_crtc_is_frame_trigger_mode(&mtk_crtc->base) ||
+	    !mtk_crtc_with_trigger_loop(&mtk_crtc->base))
+		return false;
+
+	atomic_inc(&mtk_crtc->p26_inflight_flushes);
+	/* Order p26_inflight_flushes increment before GCE flush submission */
+	smp_mb__after_atomic();
+	return true;
+}
+
+static inline void mtk_crtc_p26_track_dirty_end(struct mtk_drm_crtc *mtk_crtc,
+						bool tracked, bool ok)
+{
+	if (!tracked || !mtk_crtc)
+		return;
+
+	if (ok) {
+		atomic_inc(&mtk_crtc->p26_dirty_seq);
+		/*
+		 * Pair with smp_rmb() in mtk_dsi_p26_probe_gce_dirty_prelock()
+		 * so p26_dirty_seq is visible before p26_inflight_flushes drops.
+		 */
+		smp_mb__after_atomic();
+	}
+	atomic_dec(&mtk_crtc->p26_inflight_flushes);
+}
 bool mtk_dsi_is_trig_blocked(struct drm_crtc *crtc);
+bool mtk_dsi_is_p26_cmd_crtc(struct drm_crtc *crtc);
 void mtk_dsi_cmd_vsync_start(struct drm_crtc *crtc);
 void mtk_dsi_cmd_vsync_on_vblank_enable(struct drm_crtc *crtc);
+void mtk_dsi_cmd_vsync_on_vblank_disable(struct drm_crtc *crtc);
 void mtk_dsi_cmd_vsync_trig_stop(struct drm_crtc *crtc);
 void mtk_dsi_cmd_vsync_stop(struct drm_crtc *crtc);
 

@@ -11,6 +11,7 @@
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_bridge.h>
 #include <drm/drm_encoder.h>
+#include <drm/drm_vblank.h>
 #include <linux/delay.h>
 #include <linux/clk.h>
 #include <linux/sched.h>
@@ -482,17 +483,29 @@ static void mtk_dsi_mask(struct mtk_dsi *dsi, u32 offset, u32 mask, u32 data)
 
 static bool mtk_dsi_doze_state(struct mtk_dsi *dsi)
 {
-	struct drm_crtc *crtc = dsi->encoder.crtc;
-	struct mtk_crtc_state *state = to_mtk_crtc_state(crtc->state);
+	struct drm_crtc *crtc = dsi ? dsi->encoder.crtc : NULL;
+	struct mtk_crtc_state *state;
 
+	if (!crtc && dsi && dsi->ddp_comp.mtk_crtc)
+		crtc = &dsi->ddp_comp.mtk_crtc->base;
+	if (!crtc || !crtc->state)
+		return false;
+
+	state = to_mtk_crtc_state(crtc->state);
 	return state->prop_val[CRTC_PROP_DOZE_ACTIVE];
 }
 
 static bool mtk_dsi_skip_panel_switch(struct mtk_dsi *dsi)
 {
-	struct drm_crtc *crtc = dsi->encoder.crtc;
-	struct mtk_crtc_state *state = to_mtk_crtc_state(crtc->state);
+	struct drm_crtc *crtc = dsi ? dsi->encoder.crtc : NULL;
+	struct mtk_crtc_state *state;
 
+	if (!crtc && dsi && dsi->ddp_comp.mtk_crtc)
+		crtc = &dsi->ddp_comp.mtk_crtc->base;
+	if (!crtc || !crtc->state)
+		return false;
+
+	state = to_mtk_crtc_state(crtc->state);
 	return (state->prop_val[CRTC_PROP_USER_SCEN] & USER_SCEN_SKIP_PANEL_SWITCH);
 }
 
@@ -911,6 +924,10 @@ static void mtk_dsi_phy_timconfig(struct mtk_dsi *dsi,
 	dsi->ext = find_panel_ext(dsi->panel);
 	if (!dsi->ext)
 		return;
+	if (!dsi->data_rate)
+		dsi->data_rate = mtk_dsi_default_rate(dsi);
+	if (!dsi->data_rate)
+		return;
 
 	if (dsi->ext && dsi->ext->params->is_cphy)
 		mtk_dsi_cphy_timconfig(dsi, handle);
@@ -1226,6 +1243,10 @@ static int mtk_dsi_set_data_rate(struct mtk_dsi *dsi)
 
 	/* Store DSI data rate in MHz */
 	dsi->data_rate = data_rate;
+	if (!dsi->is_slave && dsi->ddp_comp.id == DDP_COMPONENT_DSI0 &&
+	    dsi->ext && dsi->ext->funcs && dsi->ext->funcs->cold_recover &&
+	    data_rate > 0)
+		WRITE_ONCE(dsi->p26_hw_pll_clk, data_rate / 2U);
 	if (dsi->slave_dsi)
 		dsi->slave_dsi->data_rate = data_rate;
 
@@ -2374,10 +2395,22 @@ static void mtk_dsi_cmdq(struct mtk_dsi *dsi, const struct mipi_dsi_msg *msg);
 #define P26_PLL_CLK_PHASE_LOCKED	494U
 #define P26_PLL_CLK_SLOPE_MATCH		406U
 /*
- * Center 494 MHz GRAM write (~12.62 ms) inside the 13.18 ms tear-free window
- * [312 .. 1489] (~9.0 ms early margin + ~4.1 ms late margin to scanline 0).
+ * Center 494 MHz GRAM write (~12.63 ms) symmetrically inside the ~12.5 ms
+ * tear-free launch window [370 .. 1475] (~6.8 ms early margin + ~5.7 ms late
+ * margin to scanline wrap, with inter-frame porch reads landing near sl ~680).
  */
-#define P26_DCS45_TARGET_SL		1120U
+#define P26_DCS45_TARGET_SL		980U
+#define P26_DCS45_DEFAULT_VTOTAL	1490U
+#define P26_DCS45_MAX_VALID_SL		1664U
+#define P26_PORCH_LEAD_NS		3350000LL
+#define P26_PORCH_MIN_SINCE_TE_NS	13100000LL
+#define P26_PORCH_MIN_UNTIL_TE_NS	1500000LL
+#define P26_PORCH_406_LEAD_NS		1600000LL
+#define P26_PORCH_406_WAKE_SINCE_TE_NS	15050000LL
+#define P26_PORCH_406_MIN_SINCE_TE_NS	12000000LL
+#define P26_PORCH_406_MIN_UNTIL_TE_NS	550000LL
+#define P26_OUTLIER_CONFIRM_MAX_AGE_NS	350000000LL
+#define P26_IDLE_VBLANK_WAKE_GUARD_NS	25000000LL
 
 struct p26_te_diag_snapshot {
 	u8 mode;
@@ -2385,19 +2418,307 @@ struct p26_te_diag_snapshot {
 	int dcs0e_ret;
 	u16 sl1;
 	u16 sl2;
+	u16 vtot;
 	unsigned int edges;
 	unsigned int cands;
 	unsigned int target_pll;
 	unsigned int recover_cnt;
+	unsigned int resync_cnt;
+	unsigned int snap_cnt;
 	s64 min_ns;
 	s64 max_ns;
 	s64 period_ns;
 	s64 gap_thresh_ns;
+	s64 last_err_ns;
+	s64 max_abs_err_ns;
 };
+
+static inline bool mtk_dsi_is_p26_cmd_panel(struct mtk_dsi *dsi)
+{
+	return dsi &&
+	       disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL &&
+	       !dsi->is_slave && !dsi->slave_dsi &&
+	       dsi->ddp_comp.id == DDP_COMPONENT_DSI0 &&
+	       mtk_dsi_is_cmd_mode(&dsi->ddp_comp) &&
+	       dsi->ext && dsi->ext->funcs &&
+	       dsi->ext->funcs->cold_recover;
+}
+
+bool mtk_dsi_is_p26_cmd_crtc(struct drm_crtc *crtc)
+{
+	struct mtk_drm_crtc *mtk_crtc;
+	struct mtk_ddp_comp *output_comp;
+
+	if (!crtc || drm_crtc_index(crtc) != 0 ||
+	    !mtk_crtc_is_frame_trigger_mode(crtc))
+		return false;
+
+	mtk_crtc = to_mtk_crtc(crtc);
+	if (!mtk_crtc)
+		return false;
+
+	output_comp = mtk_ddp_comp_request_output(mtk_crtc);
+	if (!output_comp && crtc->dev && crtc->dev->dev_private) {
+		struct mtk_drm_private *priv = crtc->dev->dev_private;
+
+		output_comp = priv->ddp_comp[DDP_COMPONENT_DSI0];
+	}
+	if (!output_comp || output_comp->id != DDP_COMPONENT_DSI0)
+		return false;
+
+	return mtk_dsi_is_p26_cmd_panel(
+		container_of(output_comp, struct mtk_dsi, ddp_comp));
+}
+
+static inline bool mtk_dsi_p26_vsync_ready(struct mtk_dsi *dsi)
+{
+	if (!mtk_dsi_is_p26_cmd_panel(dsi))
+		return true;
+	return READ_ONCE(dsi->output_en) ||
+	       READ_ONCE(dsi->p26_ddic_dead) ||
+	       READ_ONCE(dsi->p26_recovery_clk_dropped);
+}
+
+static inline bool mtk_dsi_p26_at_slope_match_clk(struct mtk_dsi *dsi)
+{
+	unsigned int hw_pll;
+
+	if (!mtk_dsi_is_p26_cmd_panel(dsi))
+		return false;
+	hw_pll = READ_ONCE(dsi->p26_hw_pll_clk);
+	if (hw_pll > 0)
+		return hw_pll < P26_PLL_CLK_PHASE_LOCKED;
+	if (dsi->data_rate > 0)
+		return dsi->data_rate < P26_PLL_CLK_PHASE_LOCKED * 2U;
+	return true;
+}
+
+static inline bool mtk_dsi_p26_need_pll_switch(struct mtk_dsi *dsi)
+{
+	unsigned int target;
+
+	if (!mtk_dsi_is_p26_cmd_panel(dsi))
+		return false;
+	target = READ_ONCE(dsi->p26_target_pll_clk);
+	if (!target)
+		return false;
+	if (READ_ONCE(dsi->p26_hw_pll_clk) != target ||
+	    dsi->data_rate != target * 2U)
+		return true;
+	return dsi->ext && dsi->ext->params &&
+	       dsi->ext->params->pll_clk != target;
+}
+
+static inline void mtk_dsi_p26_clear_idle_wake_defer_locked(struct mtk_dsi *dsi)
+{
+	if (dsi->p26_idle_wake_deferred) {
+		dsi->p26_idle_wake_deferred = false;
+		if (!dsi->te_vblank_locked)
+			WRITE_ONCE(dsi->next_vsync_target, 0);
+	}
+}
+
+static inline bool mtk_dsi_p26_can_defer_ulps_wake(struct mtk_dsi *dsi,
+						   struct mtk_drm_crtc *mtk_crtc)
+{
+	struct mtk_drm_private *priv;
+
+	if (!mtk_dsi_is_p26_cmd_panel(dsi) || dsi->trig_loop_active ||
+	    !READ_ONCE(dsi->output_en) || READ_ONCE(dsi->doze_enabled) ||
+	    READ_ONCE(dsi->p26_ddic_dead) ||
+	    READ_ONCE(dsi->p26_recovery_clk_dropped) ||
+	    READ_ONCE(dsi->p26_rails_unpowered) ||
+	    system_state != SYSTEM_RUNNING ||
+	    !mtk_crtc || !mtk_crtc->base.dev || !mtk_crtc->idlemgr ||
+	    (!atomic_read(&mtk_crtc->idlemgr->idlemgr_task_active) &&
+	     !mtk_drm_is_idle(&mtk_crtc->base)))
+		return false;
+
+	priv = mtk_crtc->base.dev->dev_private;
+	return priv && mtk_drm_helper_get_opt(priv->helper_opt,
+					      MTK_DRM_OPT_IDLE_MGR);
+}
+
+static bool mtk_dsi_p26_has_sf_consumer(struct mtk_drm_crtc *mtk_crtc,
+					bool *out_vblank_waiter,
+					struct timer_list **out_disable_timer)
+{
+	unsigned int pipe;
+	struct mtk_drm_private *priv;
+	bool vblank_waiter = false;
+	bool pf_in_flight = false;
+
+	if (out_vblank_waiter)
+		*out_vblank_waiter = false;
+	if (out_disable_timer)
+		*out_disable_timer = NULL;
+	if (!mtk_crtc || !mtk_crtc->base.dev)
+		return false;
+
+	pipe = drm_crtc_index(&mtk_crtc->base);
+	priv = mtk_crtc->base.dev->dev_private;
+	if (pipe < mtk_crtc->base.dev->num_crtcs) {
+		struct drm_vblank_crtc *vblank =
+			&mtk_crtc->base.dev->vblank[pipe];
+
+		vblank_waiter = atomic_read(&vblank->refcount) > 0;
+		if (out_disable_timer && READ_ONCE(vblank->enabled))
+			*out_disable_timer = &vblank->disable_timer;
+	}
+	if (priv && pipe < MAX_CRTC) {
+		s32 pending_pf = (s32)((u32)atomic_read(&priv->crtc_present[pipe]) -
+				       (u32)atomic_read(&priv->crtc_rel_present[pipe]));
+
+		pf_in_flight = pending_pf > 0;
+	}
+
+	if (out_vblank_waiter)
+		*out_vblank_waiter = vblank_waiter;
+	return vblank_waiter || pf_in_flight;
+}
+
+static bool mtk_dsi_p26_cmdq_client_busy(struct cmdq_client *cl)
+{
+	struct cmdq_pkt *pkt = NULL;
+	u32 pkt_cnt = 0;
+
+	if (!cl || !cl->chan)
+		return false;
+	if (cmdq_task_get_pkt_from_thread(cl->chan, &pkt, 1, &pkt_cnt) < 0)
+		return true;
+	return pkt_cnt > 0;
+}
+
+struct p26_gce_dirty_state {
+	u32 dirty_seq;
+	bool flush_pending;
+	bool cfg_busy;
+};
+
+static void mtk_dsi_p26_probe_gce_dirty_prelock(
+	struct mtk_drm_crtc *mtk_crtc, struct p26_gce_dirty_state *st)
+{
+	struct cmdq_client *cl;
+	u32 seq1, seq2;
+
+	st->dirty_seq = 0;
+	st->flush_pending = false;
+	st->cfg_busy = false;
+	if (!mtk_crtc)
+		return;
+
+	seq1 = (u32)atomic_read(&mtk_crtc->p26_dirty_seq);
+	/*
+	 * Pair with smp_mb__after_atomic() in mtk_crtc_p26_track_dirty_*()
+	 * so neither early consumption nor missed post-flush dirty_seq occurs.
+	 */
+	smp_rmb();
+	st->flush_pending = atomic_read(&mtk_crtc->flush_count) > 0;
+	cl = mtk_crtc->gce_obj.client[CLIENT_CFG];
+	st->cfg_busy = (atomic_read(&mtk_crtc->p26_inflight_flushes) > 0) ||
+		       mtk_dsi_p26_cmdq_client_busy(cl);
+	/* Re-read p26_dirty_seq after cfg_busy to close the MP window */
+	smp_rmb();
+	seq2 = (u32)atomic_read(&mtk_crtc->p26_dirty_seq);
+	st->dirty_seq = seq2;
+	if (seq1 != seq2)
+		st->cfg_busy = true;
+}
+
+static inline void mtk_dsi_p26_sync_dirty_seq_locked(
+	struct mtk_dsi *dsi, struct mtk_drm_crtc *mtk_crtc)
+{
+	if (mtk_crtc)
+		dsi->p26_consumed_dirty_seq =
+			(u32)atomic_read(&mtk_crtc->p26_dirty_seq);
+}
+
+static inline bool mtk_dsi_p26_has_unconsumed_dirty(
+	struct mtk_dsi *dsi, struct mtk_drm_crtc *mtk_crtc)
+{
+	unsigned long flags;
+	bool pending = false;
+
+	if (!dsi || !mtk_crtc)
+		return false;
+
+	spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+	pending = ((u32)atomic_read(&mtk_crtc->p26_dirty_seq) !=
+		   dsi->p26_consumed_dirty_seq) ||
+		  (atomic_read(&mtk_crtc->p26_inflight_flushes) > 0);
+	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+	return pending;
+}
+
+static inline void mtk_dsi_p26_restore_unconsumed_dirty(
+	struct mtk_dsi *dsi, struct mtk_drm_crtc *mtk_crtc)
+{
+	unsigned long flags;
+
+	if (!dsi || !mtk_crtc)
+		return;
+
+	spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+	dsi->p26_consumed_dirty_seq =
+		(u32)atomic_read(&mtk_crtc->p26_dirty_seq) - 1U;
+	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+}
+
+static void mtk_dsi_p26_consume_gce_dirty_locked(
+	struct mtk_dsi *dsi, const struct p26_gce_dirty_state *st,
+	ktime_t te_time)
+{
+	bool seq_unconsumed = st &&
+			      (st->dirty_seq != dsi->p26_consumed_dirty_seq);
+	bool hw_busy = dsi->dsi_reg_accessible &&
+		       ((readl(dsi->regs + DSI_INTSTA) & DSI_BUSY) ||
+			(readl(dsi->regs + DSI_CMD_TYPE1_HS) &
+			 CMD_HS_HFP_BLANKING_HS_EN));
+
+	if ((st && (st->flush_pending || st->cfg_busy)) ||
+	    seq_unconsumed || hw_busy)
+		WRITE_ONCE(dsi->last_gce_te_time, te_time);
+	if (seq_unconsumed && !st->cfg_busy)
+		dsi->p26_consumed_dirty_seq = st->dirty_seq;
+}
+
+static bool mtk_dsi_p26_eval_deferred_te_locked(
+	struct mtk_dsi *dsi, const struct p26_gce_dirty_state *gce_st)
+{
+	ktime_t now_done;
+	bool slope_clk;
+
+	if (!dsi->p26_lprx_deferred_te)
+		return false;
+
+	dsi->p26_lprx_deferred_te = false;
+	if (!dsi->trig_loop_active || !dsi->dsi_reg_accessible ||
+	    dsi->p26_recovering || dsi->p26_shutdown_rails_off)
+		return false;
+
+	now_done = ktime_get();
+	if (dsi->last_vsync_emit_time != 0 &&
+	    ktime_to_ns(ktime_sub(now_done,
+				  dsi->last_vsync_emit_time)) > 3000000LL)
+		return false;
+
+	slope_clk = mtk_dsi_p26_at_slope_match_clk(dsi);
+	if (!slope_clk && dsi->dcs45_valid && dsi->dcs45_cal_t != 0 &&
+	    ktime_to_ns(ktime_sub(now_done, dsi->dcs45_cal_t)) <= 1000000LL &&
+	    dsi->dcs45_cal_sl < 350U)
+		return false;
+
+	if (mtk_dsi_is_p26_cmd_panel(dsi))
+		mtk_dsi_p26_consume_gce_dirty_locked(dsi, gce_st, now_done);
+	return true;
+}
 
 static void mtk_dsi_fill_te_diag_snapshot_locked(
 	struct mtk_dsi *dsi, struct p26_te_diag_snapshot *snap);
 static void mtk_dsi_log_te_diag(const struct p26_te_diag_snapshot *s);
+static void mtk_dsi_update_te_diag_silent(const struct p26_te_diag_snapshot *s);
+static ktime_t mtk_dsi_calc_next_vsync_locked(struct mtk_dsi *dsi, ktime_t now,
+					      s64 min_lead_ns);
 
 static int mtk_dsi_p26_lp_tx_fast(struct mtk_dsi *dsi,
 				  const struct mipi_dsi_msg *msg)
@@ -2410,13 +2731,13 @@ static int mtk_dsi_p26_lp_tx_fast(struct mtk_dsi *dsi,
 	mtk_dsi_cmdq(dsi, msg);
 	mtk_dsi_start(dsi);
 
-	for (i = 0; i < 300; i++) {
+	for (i = 0; i < 100; i++) {
 		val = readl(dsi->regs + DSI_INTSTA);
 		if ((val & CMD_DONE_INT_FLAG) && !(val & DSI_BUSY)) {
 			writel(~CMD_DONE_INT_FLAG, dsi->regs + DSI_INTSTA);
 			return 0;
 		}
-		udelay(5);
+		udelay(2);
 	}
 
 	writel(0, dsi->regs + DSI_START);
@@ -2461,7 +2782,7 @@ static int mtk_dsi_p26_lp_rx_fast(struct mtk_dsi *dsi, u8 cmd, u8 *rx_buf,
 	mtk_dsi_cmdq(dsi, &rd_msg);
 	mtk_dsi_start(dsi);
 
-	for (i = 0; i < 300; i++) {
+	for (i = 0; i < 100; i++) {
 		val = readl(dsi->regs + DSI_INTSTA);
 		if (val & LPRX_RD_RDY_INT_FLAG) {
 			if (ts_out)
@@ -2475,11 +2796,20 @@ static int mtk_dsi_p26_lp_rx_fast(struct mtk_dsi *dsi, u8 cmd, u8 *rx_buf,
 					      ((u32)read_data[3] << 24);
 			writel(~(LPRX_RD_RDY_INT_FLAG | CMD_DONE_INT_FLAG),
 			       dsi->regs + DSI_INTSTA);
-			for (j = 0; j < 100; j++) {
+			for (j = 0; j < 20; j++) {
 				mtk_dsi_mask(dsi, DSI_RACK, RACK, RACK);
 				if (!(readl(dsi->regs + DSI_INTSTA) & DSI_BUSY))
 					break;
 				udelay(2);
+			}
+			if (readl(dsi->regs + DSI_INTSTA) & DSI_BUSY) {
+				writel(0, dsi->regs + DSI_START);
+				mtk_dsi_mask(dsi, DSI_RACK, RACK, RACK);
+				mtk_dsi_reset_engine(dsi);
+				writel(~(CMD_DONE_INT_FLAG |
+					 LPRX_RD_RDY_INT_FLAG),
+				       dsi->regs + DSI_INTSTA);
+				return -EIO;
 			}
 
 			pkt_type = read_data[0];
@@ -2501,7 +2831,7 @@ static int mtk_dsi_p26_lp_rx_fast(struct mtk_dsi *dsi, u8 cmd, u8 *rx_buf,
 			}
 			return -EIO;
 		}
-		udelay(5);
+		udelay(2);
 	}
 
 	writel(0, dsi->regs + DSI_START);
@@ -2510,6 +2840,342 @@ static int mtk_dsi_p26_lp_rx_fast(struct mtk_dsi *dsi, u8 cmd, u8 *rx_buf,
 	writel(~(CMD_DONE_INT_FLAG | LPRX_RD_RDY_INT_FLAG),
 	       dsi->regs + DSI_INTSTA);
 	return -ETIMEDOUT;
+}
+
+static bool mtk_dsi_p26_dcs45_pair_consistent(u16 sl_a, ktime_t t_a,
+					      u16 sl_b, ktime_t t_b,
+					      u16 vtot_hint)
+{
+	s64 dt_ns;
+	u16 vtot, dsl;
+	int exp_dsl, max_tol, diff;
+
+	if (sl_a >= P26_DCS45_MAX_VALID_SL || sl_b >= P26_DCS45_MAX_VALID_SL)
+		return false;
+	dt_ns = ktime_to_ns(ktime_sub(t_b, t_a));
+	if (dt_ns < 0 || dt_ns > 2000000LL)
+		return false;
+
+	vtot = max3((u16)(vtot_hint ? vtot_hint : P26_DCS45_DEFAULT_VTOTAL),
+		    (u16)(sl_a + 1U), (u16)(sl_b + 1U));
+	dsl = (sl_b >= sl_a) ? (sl_b - sl_a) : (vtot + sl_b - sl_a);
+	exp_dsl = (int)div_u64((u64)dt_ns * vtot, 16750000ULL);
+	max_tol = min(48, 22 + (exp_dsl >> 3));
+	diff = (int)dsl - exp_dsl;
+	if (diff < 0)
+		diff = -diff;
+	return diff <= max_tol;
+}
+
+static u16 mtk_dsi_p26_observe_vtotal_locked(struct mtk_dsi *dsi, u16 sl)
+{
+	u16 vtot_base = dsi->dcs45_vtotal ?
+			dsi->dcs45_vtotal : P26_DCS45_DEFAULT_VTOTAL;
+
+	if (sl >= P26_DCS45_MAX_VALID_SL)
+		return vtot_base;
+	if (sl >= vtot_base) {
+		if (dsi->dcs45_vtot_cand >= vtot_base) {
+			u16 confirmed = min(sl, dsi->dcs45_vtot_cand) + 1U;
+
+			vtot_base = max(vtot_base, confirmed);
+			dsi->dcs45_vtotal = vtot_base;
+			dsi->dcs45_vtot_cand = 0;
+		} else {
+			dsi->dcs45_vtot_cand = sl;
+		}
+	} else if (!dsi->dcs45_vtotal) {
+		dsi->dcs45_vtotal = vtot_base;
+	}
+	return (sl >= vtot_base) ? (sl + 1U) : vtot_base;
+}
+
+static bool mtk_dsi_p26_refine_period_locked(struct mtk_dsi *dsi, ktime_t t_sample,
+					     u16 rem, u16 vtot,
+					     bool allow_period_ref,
+					     bool confirmed_outlier_snap,
+					     s64 *io_p_ns,
+					     ktime_t *io_t_next_target)
+{
+	bool unlocked = (dsi->dcs45_locked_period_ns == 0);
+	s64 min_dt_ns = unlocked ? 43000000LL : 125000000LL;
+	s64 max_dt_ns = unlocked ? 105000000LL : 1650000000LL;
+	s64 p_ref = unlocked ? 16675000LL : *io_p_ns;
+	s64 max_diff, dt, pred, diff, p_inst;
+	u64 min_nf = unlocked ? 3ULL : 8ULL;
+	u64 max_nf = unlocked ? 6ULL : 104ULL;
+	u64 nf;
+	bool refined = false;
+
+	if (!allow_period_ref || (confirmed_outlier_snap && !unlocked) ||
+	    dsi->dcs45_last_meas_anchor == 0) {
+		if (allow_period_ref && confirmed_outlier_snap && !unlocked &&
+		    ++dsi->p26_period_reject_cnt >= 3U) {
+			dsi->dcs45_locked_period_ns = 0;
+			dsi->p26_period_reject_cnt = 0U;
+			if (dsi->p26_fast_resync_rem < 5U)
+				dsi->p26_fast_resync_rem = 5U;
+		}
+		dsi->dcs45_last_meas_anchor = *io_t_next_target;
+		return false;
+	}
+
+	dt = ktime_to_ns(ktime_sub(*io_t_next_target,
+				   dsi->dcs45_last_meas_anchor));
+	if (dt >= 0 && dt < min_dt_ns)
+		return false;
+
+	if (dt >= min_dt_ns && dt <= max_dt_ns) {
+		nf = DIV_ROUND_CLOSEST_ULL((u64)dt, (u64)p_ref);
+		if (nf >= min_nf && nf <= max_nf) {
+			pred = (s64)nf * p_ref;
+			diff = (dt >= pred) ? (dt - pred) : (pred - dt);
+			max_diff = unlocked ? div_s64(p_ref * 7, 20) :
+					      div_s64(p_ref * 3, 8);
+			if (diff <= max_diff) {
+				p_inst = div64_s64(dt + (s64)(nf >> 1),
+						   (s64)nf);
+				if (p_inst >= 15800000LL &&
+				    p_inst <= 17550000LL) {
+					if (unlocked)
+						*io_p_ns = p_inst;
+					else if (dsi->p26_fast_resync_rem > 0)
+						*io_p_ns = (*io_p_ns + p_inst +
+							    1LL) >> 1;
+					else
+						*io_p_ns = (*io_p_ns * 3 +
+							    p_inst + 2LL) >> 2;
+					dsi->dcs45_locked_period_ns = *io_p_ns;
+					dsi->p26_period_reject_cnt = 0U;
+					*io_t_next_target = ktime_add_ns(
+						t_sample,
+						div_u64((u64)rem *
+							(u64)(*io_p_ns),
+							vtot));
+					refined = true;
+				}
+			}
+		}
+		if (!refined && !unlocked) {
+			if (++dsi->p26_period_reject_cnt >= 3U) {
+				dsi->dcs45_locked_period_ns = 0;
+				dsi->p26_period_reject_cnt = 0U;
+				if (dsi->p26_fast_resync_rem < 5U)
+					dsi->p26_fast_resync_rem = 5U;
+			}
+		}
+	}
+
+	dsi->dcs45_last_meas_anchor = *io_t_next_target;
+	return refined;
+}
+
+static void mtk_dsi_p26_apply_dcs45_sample_locked(struct mtk_dsi *dsi,
+						  u16 sl, ktime_t t_sample,
+						  bool allow_period_ref,
+						  bool allow_slew,
+						  bool pair_confirmed,
+						  bool *out_snapped)
+{
+	u16 vtot_base = dsi->dcs45_vtotal ?
+			dsi->dcs45_vtotal : P26_DCS45_DEFAULT_VTOTAL;
+	u16 vtot = (sl >= vtot_base) ? (sl + 1U) : vtot_base;
+	s64 p_ns = dsi->dcs45_locked_period_ns ?
+		   dsi->dcs45_locked_period_ns : dsi->vsync_period_ns;
+	u16 rem;
+	ktime_t t_next_target;
+	bool track_grid =
+		(dsi->p26_sync_mode == P26_SYNC_SCANLINE_PLL ||
+		 (dsi->p26_sync_mode == P26_SYNC_PROBING &&
+		  !dsi->te_probe_done));
+	bool have_grid = track_grid && dsi->te_vblank_locked &&
+			 dsi->te_vblank_anchor != 0;
+	bool sf_active = false;
+	bool confirmed_outlier_snap = false;
+	bool period_refined;
+	s64 err_ns = 0;
+	s64 abs_err_ns = 0;
+	ktime_t t_pred;
+
+	if (out_snapped)
+		*out_snapped = false;
+	if (sl >= P26_DCS45_MAX_VALID_SL)
+		return;
+
+	if (p_ns < 15800000LL || p_ns > 17550000LL)
+		p_ns = 16750000LL;
+
+	rem = (sl <= P26_DCS45_TARGET_SL) ?
+	      (P26_DCS45_TARGET_SL - sl) :
+	      (vtot + P26_DCS45_TARGET_SL - sl);
+	t_next_target = ktime_add_ns(
+		t_sample, div_u64((u64)rem * (u64)p_ns, vtot));
+	t_pred = t_next_target;
+
+	if (have_grid) {
+		s64 old_p = dsi->vsync_period_ns;
+		s64 delta, q;
+
+		if (old_p < 15800000LL || old_p > 17550000LL)
+			old_p = p_ns;
+		delta = ktime_to_ns(
+			ktime_sub(t_next_target, dsi->te_vblank_anchor));
+		q = div64_s64(delta, old_p);
+		err_ns = delta - q * old_p;
+		if (err_ns > (old_p >> 1))
+			err_ns -= old_p;
+		else if (err_ns < -(old_p >> 1))
+			err_ns += old_p;
+		abs_err_ns = (err_ns >= 0) ? err_ns : -err_ns;
+
+		if (allow_slew && dsi->last_sf_sample_time != 0 &&
+		    ktime_to_ns(ktime_sub(t_next_target,
+					  dsi->last_sf_sample_time)) <=
+		    215000000LL)
+			sf_active = true;
+
+		/*
+		 * Single-read porch resyncs (!pair_confirmed) always require
+		 * 2-sample confirmation (~17..50 ms, <=350 ms freshness) on
+		 * >2.8 ms jumps — even when !sf_active — so a single corrupted
+		 * LP RX read can never poison te_vblank_anchor or vtotal;
+		 * dual-confirmed lp_dcs_sync reads (pair_confirmed == true)
+		 * apply immediately on >2.8 ms jumps without discarding.
+		 */
+		if (allow_slew && abs_err_ns > 2800000LL && pair_confirmed) {
+			confirmed_outlier_snap = true;
+		} else if (allow_slew && abs_err_ns > 2800000LL) {
+			bool confirmed = false;
+			ktime_t prev_outlier_anchor = dsi->p26_outlier_anchor;
+			s64 od = (dsi->p26_outlier_pending &&
+				  prev_outlier_anchor != 0) ?
+				 ktime_to_ns(ktime_sub(
+					 t_next_target,
+					 prev_outlier_anchor)) : 0;
+
+			if (od > 0 && od <= P26_OUTLIER_CONFIRM_MAX_AGE_NS) {
+				if (dsi->dcs45_locked_period_ns == 0) {
+					u64 oq_f = DIV_ROUND_CLOSEST_ULL(
+						(u64)od, 16675000ULL);
+
+					if (oq_f >= 1ULL && oq_f <= 22ULL &&
+					    od >= (s64)oq_f * 15800000LL -
+						  1500000LL &&
+					    od <= (s64)oq_f * 17550000LL +
+						  1500000LL)
+						confirmed = true;
+				} else {
+					s64 oq = div64_s64(od, old_p);
+					s64 oerr = od - oq * old_p;
+
+					if (oerr > (old_p >> 1))
+						oerr -= old_p;
+					else if (oerr < -(old_p >> 1))
+						oerr += old_p;
+					if (oerr >= -1500000LL &&
+					    oerr <= 1500000LL)
+						confirmed = true;
+				}
+			}
+			if (!confirmed) {
+				dsi->p26_outlier_pending = true;
+				dsi->p26_outlier_anchor = t_next_target;
+				dsi->p26_resync_retry_soon = true;
+				return;
+			}
+			confirmed_outlier_snap = true;
+		}
+	}
+	if (dsi->dcs45_locked_period_ns == 0 &&
+	    dsi->p26_outlier_pending && dsi->p26_outlier_anchor != 0 &&
+	    (dsi->dcs45_last_meas_anchor == 0 ||
+	     ktime_to_ns(ktime_sub(t_next_target,
+				   dsi->dcs45_last_meas_anchor)) >
+	     105000000LL)) {
+		s64 od = ktime_to_ns(ktime_sub(t_next_target,
+					       dsi->p26_outlier_anchor));
+
+		if (od > 0 && od <= P26_OUTLIER_CONFIRM_MAX_AGE_NS) {
+			u64 oq_f = DIV_ROUND_CLOSEST_ULL((u64)od, 16675000ULL);
+
+			if (oq_f >= 1ULL && oq_f <= 22ULL &&
+			    od >= (s64)oq_f * 15800000LL - 1500000LL &&
+			    od <= (s64)oq_f * 17550000LL + 1500000LL)
+				dsi->dcs45_last_meas_anchor =
+					dsi->p26_outlier_anchor;
+		}
+	}
+	dsi->p26_outlier_pending = false;
+	dsi->p26_outlier_anchor = 0;
+	vtot = mtk_dsi_p26_observe_vtotal_locked(dsi, sl);
+
+	period_refined = mtk_dsi_p26_refine_period_locked(
+		dsi, t_sample, rem, vtot, allow_period_ref,
+		confirmed_outlier_snap, &p_ns, &t_next_target);
+	if (allow_slew && period_refined && dsi->p26_fast_resync_rem > 0)
+		dsi->p26_fast_resync_rem--;
+	dsi->p26_porch_tick_age = 0U;
+	dsi->dcs45_cal_t = t_sample;
+	dsi->dcs45_cal_sl = sl;
+	dsi->dcs45_valid = true;
+	dsi->dcs45_sl2 = sl;
+	dsi->dcs45_period_ns = p_ns;
+	dsi->dcs45_vblank_anchor = t_next_target;
+	dsi->p26_resync_cnt++;
+
+	if (track_grid) {
+		if (have_grid) {
+			s64 old_p = dsi->vsync_period_ns;
+			s64 delta, q;
+
+			if (old_p < 15800000LL || old_p > 17550000LL)
+				old_p = p_ns;
+			delta = ktime_to_ns(
+				ktime_sub(t_next_target, dsi->te_vblank_anchor));
+			q = div64_s64(delta, old_p);
+			err_ns = delta - q * old_p;
+			if (err_ns > (old_p >> 1))
+				err_ns -= old_p;
+			else if (err_ns < -(old_p >> 1))
+				err_ns += old_p;
+			abs_err_ns = (err_ns >= 0) ? err_ns : -err_ns;
+			t_pred = ktime_add(t_next_target, ns_to_ktime(-err_ns));
+			dsi->p26_last_err_ns = err_ns;
+			if (abs_err_ns > dsi->p26_max_abs_err_ns)
+				dsi->p26_max_abs_err_ns = abs_err_ns;
+		} else {
+			dsi->p26_last_err_ns = 0;
+		}
+
+		/*
+		 * Match SurfaceFlinger VSyncTracker::kPredictorThreshold
+		 * (200 ms): while recent VSync timestamps are active in SF's
+		 * regression window (including DOZE -> ON), slew smoothly
+		 * (<= 1.0 ms < 6.0%, well inside SF's 20% outlier gate);
+		 * across >215 ms idle gaps or on a 2-sample/pair-confirmed
+		 * >2.8 ms jump, snap directly.
+		 */
+		if (sf_active && !confirmed_outlier_snap) {
+			s64 adj_ns = clamp_t(s64, err_ns / 2,
+					     -1000000LL, 1000000LL);
+
+			dsi->te_vblank_anchor =
+				ktime_add(t_pred, ns_to_ktime(adj_ns));
+			dsi->vsync_period_ns = p_ns;
+			if (abs_err_ns > 900000LL &&
+			    dsi->p26_fast_resync_rem < 4U)
+				dsi->p26_fast_resync_rem = 4U;
+		} else {
+			dsi->te_vblank_anchor = t_next_target;
+			dsi->vsync_period_ns = p_ns;
+			dsi->te_vblank_locked = true;
+			dsi->p26_fast_resync_rem = 5U;
+			if (sf_active)
+				dsi->p26_snap_cnt++;
+			if (out_snapped)
+				*out_snapped = true;
+		}
+	}
 }
 
 static bool mtk_dsi_p26_lp_dcs_sync(struct mtk_dsi *dsi, bool send_0x35,
@@ -2533,10 +3199,14 @@ static bool mtk_dsi_p26_lp_dcs_sync(struct mtk_dsi *dsi, bool send_0x35,
 	ktime_t t0 = 0, t1 = 0, t2 = 0;
 	bool need_strobe_cal;
 	bool can_cold_recover;
+	bool valid_wakeup_pair = false;
 	bool did_health_confirm = false;
 	bool ddic_healthy = true;
 	bool promoted_mode = false;
 	bool sched_pll = false;
+	bool deferred_te = false;
+	struct mtk_drm_crtc *mtk_crtc;
+	struct p26_gce_dirty_state gce_st = { 0 };
 	struct p26_te_diag_snapshot promo_snap = { 0 };
 
 	if (!dsi || dsi->is_slave || dsi->ddp_comp.id != DDP_COMPONENT_DSI0)
@@ -2544,6 +3214,7 @@ static bool mtk_dsi_p26_lp_dcs_sync(struct mtk_dsi *dsi, bool send_0x35,
 	if ((readl(dsi->regs + DSI_MODE_CTRL) & MODE) != CMD_MODE)
 		return true;
 
+	mtk_crtc = dsi->ddp_comp.mtk_crtc;
 	can_cold_recover = dsi->ext && dsi->ext->funcs &&
 			   dsi->ext->funcs->cold_recover;
 
@@ -2563,7 +3234,10 @@ static bool mtk_dsi_p26_lp_dcs_sync(struct mtk_dsi *dsi, bool send_0x35,
 
 	need_strobe_cal = full_diag && (READ_ONCE(dsi->dcs45_locked_period_ns) == 0);
 
+	preempt_disable();
 	spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+	WRITE_ONCE(dsi->p26_lprx_active, true);
+	dsi->p26_lprx_deferred_te = false;
 	saved_inten = readl(dsi->regs + DSI_INTEN);
 	writel(0, dsi->regs + DSI_INTEN);
 	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
@@ -2591,22 +3265,67 @@ static bool mtk_dsi_p26_lp_dcs_sync(struct mtk_dsi *dsi, bool send_0x35,
 					       &hdr0e);
 		ret0 = mtk_dsi_p26_lp_rx_fast(dsi, 0x45, buf0, 2, &t0, &hdr0);
 		if (ret0 >= 2) {
+			preempt_enable();
 			usleep_range(5500, 6000);
+			preempt_disable();
 			ret1 = mtk_dsi_p26_lp_rx_fast(dsi, 0x45, buf1, 2, &t1,
 						      &hdr1);
 			if (ret1 >= 2) {
+				preempt_enable();
 				usleep_range(44000, 45000);
+				preempt_disable();
 				ret2 = mtk_dsi_p26_lp_rx_fast(dsi, 0x45, buf2,
 							      2, &t2, &hdr2);
 			}
 		}
-	} else if (full_diag || READ_ONCE(dsi->dcs45_valid)) {
+	} else {
+		u16 vtot_hint = READ_ONCE(dsi->dcs45_vtotal);
+		u16 sl_a = 0, sl_b = 0;
+
+		/*
+		 * Read DCS 0x45 twice back-to-back (~45 us apart while HS clk
+		 * is already stopped and preemption is disabled) so a single
+		 * LP RX bit-flip on ULPS wake can never snap te_vblank_anchor
+		 * onto a corrupted scanline.
+		 */
+		ret1 = mtk_dsi_p26_lp_rx_fast(dsi, 0x45, buf1, 2, &t1, &hdr1);
 		ret2 = mtk_dsi_p26_lp_rx_fast(dsi, 0x45, buf2, 2, &t2, &hdr2);
+		if (ret1 >= 2)
+			sl_a = ((u16)buf1[0] << 8) | buf1[1];
+		if (ret2 >= 2)
+			sl_b = ((u16)buf2[0] << 8) | buf2[1];
+		if (ret1 >= 2 && ret2 >= 2 &&
+		    mtk_dsi_p26_dcs45_pair_consistent(sl_a, t1, sl_b, t2,
+						      vtot_hint)) {
+			valid_wakeup_pair = true;
+		} else if (ret1 >= 2 || ret2 >= 2) {
+			ret0 = mtk_dsi_p26_lp_rx_fast(dsi, 0x45, buf0, 2, &t0,
+						      &hdr0);
+			if (ret0 >= 2) {
+				u16 sl_c = ((u16)buf0[0] << 8) | buf0[1];
+
+				if ((ret2 >= 2 &&
+				     mtk_dsi_p26_dcs45_pair_consistent(
+					     sl_b, t2, sl_c, t0, vtot_hint)) ||
+				    (ret1 >= 2 &&
+				     mtk_dsi_p26_dcs45_pair_consistent(
+					     sl_a, t1, sl_c, t0, vtot_hint))) {
+					valid_wakeup_pair = true;
+					buf2[0] = buf0[0];
+					buf2[1] = buf0[1];
+					ret2 = ret0;
+					t2 = t0;
+					hdr2 = hdr0;
+				}
+			}
+		}
+
 		if (full_diag && can_cold_recover) {
-			u16 sl_chk = (ret2 >= 2) ?
+			u16 sl_chk = valid_wakeup_pair ?
 				     (((u16)buf2[0] << 8) | buf2[1]) : 0;
 
-			if (ret2 < 2 || sl_chk == 0 || sl_chk >= 2048) {
+			if (!valid_wakeup_pair || sl_chk == 0 ||
+			    sl_chk >= P26_DCS45_MAX_VALID_SL) {
 				/*
 				 * Fast read failed or hit scanline 0: confirm
 				 * across > half a 60 Hz frame (~8.5 ms) plus
@@ -2617,7 +3336,9 @@ static bool mtk_dsi_p26_lp_dcs_sync(struct mtk_dsi *dsi, bool send_0x35,
 				ret0e = mtk_dsi_p26_lp_rx_fast(dsi, 0x0e,
 							       &dcs0e, 1, NULL,
 							       &hdr0e);
+				preempt_enable();
 				usleep_range(8000, 9000);
+				preempt_disable();
 				ret2 = mtk_dsi_p26_lp_rx_fast(dsi, 0x45, buf2,
 							      2, &t2, &hdr2);
 			}
@@ -2628,9 +3349,15 @@ static bool mtk_dsi_p26_lp_dcs_sync(struct mtk_dsi *dsi, bool send_0x35,
 	writel(~(CMD_DONE_INT_FLAG | LPRX_RD_RDY_INT_FLAG),
 	       dsi->regs + DSI_INTSTA);
 	writel(old_lccon, dsi->regs + DSI_PHY_LCCON);
+	if (old_lccon & LC_HS_TX_EN)
+		udelay(15);
 	writel(old_txrx, dsi->regs + DSI_TXRX_CTRL);
 
+	if (READ_ONCE(dsi->p26_lprx_deferred_te))
+		mtk_dsi_p26_probe_gce_dirty_prelock(mtk_crtc, &gce_st);
+
 	spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+	WRITE_ONCE(dsi->p26_lprx_active, false);
 	if (need_strobe_cal) {
 		dsi->dcs0e_ret = ret0e;
 		dsi->dcs0e_val = (ret0e > 0) ? dcs0e : 0;
@@ -2645,29 +3372,43 @@ static bool mtk_dsi_p26_lp_dcs_sync(struct mtk_dsi *dsi, bool send_0x35,
 
 			dsi->dcs45_sl1 = sl0;
 			dsi->dcs45_sl2 = sl2;
-			if (ret0e > 0 && sl0 < 2048 && sl1 < 2048 &&
-			    sl2 < 2048 && (sl0 != sl1 || sl1 != sl2))
+			if (ret0e > 0 && sl0 < P26_DCS45_MAX_VALID_SL &&
+			    sl1 < P26_DCS45_MAX_VALID_SL &&
+			    sl2 < P26_DCS45_MAX_VALID_SL &&
+			    (sl0 != sl1 || sl1 != sl2))
 				ddic_healthy = true;
-			if (sl0 < 2048 && sl1 < 2048 && sl2 < 2048 &&
-			    sl0 != sl1 && dt01 >= 4000000LL &&
-			    dt02 >= 45000000LL && dt02 <= 65000000LL) {
-				u16 vtot = max3((u16)1490, (u16)(sl0 + 1),
-						(u16)(max(sl1, sl2) + 1));
-				u16 dsl01 = (sl1 >= sl0) ? (sl1 - sl0) :
-					    (vtot + sl1 - sl0);
+			if (sl0 < P26_DCS45_MAX_VALID_SL &&
+			    sl1 < P26_DCS45_MAX_VALID_SL &&
+			    sl2 < P26_DCS45_MAX_VALID_SL &&
+			    sl0 != sl1 && dt01 >= 3500000LL &&
+			    dt02 >= 42000000LL && dt02 <= 95000000LL) {
+				u16 base_vtot = dsi->dcs45_vtotal ?
+					dsi->dcs45_vtotal :
+					(u16)P26_DCS45_DEFAULT_VTOTAL;
+				u16 vtot;
+				u16 dsl01;
 
-				if (dsl01 >= 180 && dsl01 <= 980) {
+				mtk_dsi_p26_observe_vtotal_locked(dsi, sl0);
+				mtk_dsi_p26_observe_vtotal_locked(dsi, sl1);
+				if (dsi->dcs45_vtotal)
+					base_vtot = dsi->dcs45_vtotal;
+				vtot = max_t(u16, base_vtot,
+					     max_t(u16, sl0 + 1U,
+						   max(sl1, sl2) + 1U));
+				dsl01 = (sl1 >= sl0) ? (sl1 - sl0) :
+					(vtot + sl1 - sl0);
+
+				if (dsl01 >= 120 && dsl01 <= 1280) {
 					s64 p_coarse = (s64)div_u64(
 						(u64)dt01 * vtot, dsl01);
 					s32 sdsl = (s32)sl2 - (s32)sl0;
 					s64 frac_ns, rem_full_ns, total_lines;
-					s64 p_ns = 16666667LL;
+					s64 p_ns = 16750000LL;
 					u64 n_frames;
-					u16 rem;
 
-					if (p_coarse < 15000000LL ||
-					    p_coarse > 18500000LL)
-						p_coarse = 16666667LL;
+					if (p_coarse < 15800000LL ||
+					    p_coarse > 17600000LL)
+						p_coarse = 16750000LL;
 					if (sdsl > (s32)(vtot / 2))
 						sdsl -= (s32)vtot;
 					else if (sdsl < -(s32)(vtot / 2))
@@ -2688,31 +3429,29 @@ static bool mtk_dsi_p26_lp_dcs_sync(struct mtk_dsi *dsi, bool send_0x35,
 						p_ns = div64_s64(
 							dt02 * (s64)vtot,
 							total_lines);
-					if (p_ns < 15800000LL ||
-					    p_ns > 17500000LL)
-						p_ns = 16666667LL;
+					if (p_ns < 15900000LL ||
+					    p_ns > 17450000LL)
+						p_ns = 16750000LL;
 
-					rem = (sl2 <= P26_DCS45_TARGET_SL) ?
-					      (P26_DCS45_TARGET_SL - sl2) :
-					      (vtot + P26_DCS45_TARGET_SL - sl2);
-					dsi->dcs45_valid = true;
-					dsi->dcs45_vtotal = vtot;
-					dsi->dcs45_period_ns = p_ns;
 					dsi->dcs45_locked_period_ns = p_ns;
-					dsi->dcs45_cal_t = t2;
-					dsi->dcs45_cal_sl = sl2;
-					dsi->dcs45_vblank_anchor = ktime_add_ns(
-						t2,
-						div_u64((u64)rem * (u64)p_ns,
-							vtot));
-					if (dsi->p26_sync_mode ==
-					    P26_SYNC_SCANLINE_PLL) {
-						dsi->vsync_period_ns = p_ns;
-						dsi->te_vblank_anchor =
-							dsi->dcs45_vblank_anchor;
-						dsi->te_vblank_locked = true;
-					}
+					dsi->p26_period_reject_cnt = 0U;
+					mtk_dsi_p26_apply_dcs45_sample_locked(
+						dsi, sl2, t2, false, false,
+						false, NULL);
 				}
+			}
+			/*
+			 * Even if severe boot CPU contention pushed strobe
+			 * sleep intervals outside the 3-frame period window,
+			 * seed valid initial phase from sl2 so Frame 1 locks
+			 * at 494 MHz and active 50 ms resync refines period.
+			 */
+			if (ddic_healthy && !dsi->dcs45_valid &&
+			    sl2 < P26_DCS45_MAX_VALID_SL) {
+				dsi->p26_fast_resync_rem = 5U;
+				mtk_dsi_p26_apply_dcs45_sample_locked(
+					dsi, sl2, t2, false, false,
+					false, NULL);
 			}
 		}
 	} else if (did_health_confirm) {
@@ -2720,136 +3459,25 @@ static bool mtk_dsi_p26_lp_dcs_sync(struct mtk_dsi *dsi, bool send_0x35,
 
 		dsi->dcs0e_ret = ret0e;
 		dsi->dcs0e_val = (ret0e > 0) ? dcs0e : 0;
-		if (ret0e > 0 && ret2 >= 2 && sl2 > 0 && sl2 < 2048) {
-			u16 vtot = dsi->dcs45_vtotal ? dsi->dcs45_vtotal : 1490;
-			s64 p_ns = dsi->dcs45_locked_period_ns ?
-				   dsi->dcs45_locked_period_ns :
-				   dsi->vsync_period_ns;
-			u16 rem;
-			ktime_t anchor;
-
-			if (sl2 >= vtot) {
-				vtot = sl2 + 1;
-				dsi->dcs45_vtotal = vtot;
-			}
-			if (p_ns < 15800000LL || p_ns > 17500000LL)
-				p_ns = 16666667LL;
-			dsi->dcs45_cal_t = t2;
-			dsi->dcs45_cal_sl = sl2;
-			rem = (sl2 <= P26_DCS45_TARGET_SL) ?
-			      (P26_DCS45_TARGET_SL - sl2) :
-			      (vtot + P26_DCS45_TARGET_SL - sl2);
-			anchor = ktime_add_ns(
-				t2, div_u64((u64)rem * (u64)p_ns, vtot));
-			dsi->dcs45_valid = true;
-			dsi->dcs45_sl2 = sl2;
-			dsi->dcs45_period_ns = p_ns;
-			dsi->dcs45_vblank_anchor = anchor;
-			if (dsi->p26_sync_mode == P26_SYNC_SCANLINE_PLL) {
-				dsi->vsync_period_ns = p_ns;
-				dsi->te_vblank_anchor = anchor;
-			}
+		if (ret0e > 0 && ret2 >= 2 && sl2 > 0 &&
+		    sl2 < P26_DCS45_MAX_VALID_SL) {
+			mtk_dsi_p26_apply_dcs45_sample_locked(
+				dsi, sl2, t2, false, false, false, NULL);
 		} else {
 			dsi->dcs45_valid = false;
 			dsi->dcs45_sl1 = 0;
 			dsi->dcs45_sl2 = sl2;
 			ddic_healthy = false;
 		}
-	} else if (ret2 >= 2 && (full_diag || dsi->dcs45_valid)) {
+	} else if (valid_wakeup_pair && ret2 >= 2) {
 		u16 sl2 = ((u16)buf2[0] << 8) | buf2[1];
-		u16 vtot = dsi->dcs45_vtotal ? dsi->dcs45_vtotal : 1490;
 
-		if (sl2 >= vtot && sl2 < 2048) {
-			vtot = sl2 + 1;
-			dsi->dcs45_vtotal = vtot;
-		}
-		if (sl2 < vtot) {
-			s64 p_ns = dsi->dcs45_locked_period_ns ?
-				   dsi->dcs45_locked_period_ns :
-				   dsi->vsync_period_ns;
-			u16 rem;
-			ktime_t anchor;
-
-			if (p_ns < 15800000LL || p_ns > 17500000LL)
-				p_ns = 16666667LL;
-
-			/*
-			 * Multi-second zero-cost crystal period refinement
-			 * across idle wakeups while panel stayed powered on.
-			 */
-			if (!full_diag && dsi->dcs45_cal_t != 0) {
-				s64 dt_cal = ktime_to_ns(
-					ktime_sub(t2, dsi->dcs45_cal_t));
-
-				if (dt_cal >= 150000000LL &&
-				    dt_cal <= 2500000000LL) {
-					s32 sdsl = (s32)sl2 -
-						   (s32)dsi->dcs45_cal_sl;
-					s64 frac_ns, rem_full_ns;
-
-					if (sdsl > (s32)(vtot / 2))
-						sdsl -= (s32)vtot;
-					else if (sdsl < -(s32)(vtot / 2))
-						sdsl += (s32)vtot;
-
-					frac_ns = div_s64((s64)sdsl * p_ns,
-							  vtot);
-					rem_full_ns = dt_cal - frac_ns;
-					if (rem_full_ns >= p_ns * 6) {
-						u64 nf = DIV_ROUND_CLOSEST_ULL(
-							(u64)rem_full_ns,
-							(u64)p_ns);
-						s64 pred = (s64)nf * p_ns +
-							   frac_ns;
-						s64 err = (dt_cal > pred) ?
-							  (dt_cal - pred) :
-							  (pred - dt_cal);
-
-						if (nf >= 8 &&
-						    err <= 2500000LL) {
-							s64 tot_l =
-								(s64)nf * vtot +
-								(s64)sdsl;
-							s64 p_ref = div64_s64(
-								dt_cal *
-								(s64)vtot,
-								tot_l);
-
-							if (p_ref >= 15900000LL &&
-							    p_ref <= 17400000LL) {
-								p_ns = (p_ns * 3 +
-									p_ref) >> 2;
-								dsi->dcs45_locked_period_ns =
-									p_ns;
-								dsi->dcs45_cal_t = t2;
-								dsi->dcs45_cal_sl = sl2;
-							}
-						}
-					}
-				} else if (dt_cal > 2500000000LL ||
-					   dt_cal < 0) {
-					dsi->dcs45_cal_t = t2;
-					dsi->dcs45_cal_sl = sl2;
-				}
-			} else {
-				dsi->dcs45_cal_t = t2;
-				dsi->dcs45_cal_sl = sl2;
-			}
-
-			rem = (sl2 <= P26_DCS45_TARGET_SL) ?
-			      (P26_DCS45_TARGET_SL - sl2) :
-			      (vtot + P26_DCS45_TARGET_SL - sl2);
-			anchor = ktime_add_ns(
-				t2, div_u64((u64)rem * (u64)p_ns, vtot));
-			dsi->dcs45_valid = true;
-			dsi->dcs45_sl2 = sl2;
-			dsi->dcs45_period_ns = p_ns;
-			dsi->dcs45_vblank_anchor = anchor;
-			if (dsi->p26_sync_mode == P26_SYNC_SCANLINE_PLL) {
-				dsi->vsync_period_ns = p_ns;
-				dsi->te_vblank_anchor = anchor;
-			}
-		}
+		mtk_dsi_p26_apply_dcs45_sample_locked(
+			dsi, sl2, t2, !full_diag, !full_diag, true, NULL);
+	} else if (!full_diag) {
+		dsi->p26_resync_retry_soon = true;
+		if (dsi->p26_fast_resync_rem < 3U)
+			dsi->p26_fast_resync_rem = 3U;
 	}
 
 	/*
@@ -2864,12 +3492,33 @@ static bool mtk_dsi_p26_lp_dcs_sync(struct mtk_dsi *dsi, bool send_0x35,
 		dsi->te_vblank_locked = true;
 		dsi->vsync_period_ns = dsi->dcs45_period_ns;
 		dsi->te_vblank_anchor = dsi->dcs45_vblank_anchor;
-		dsi->p26_target_pll_clk = P26_PLL_CLK_PHASE_LOCKED;
+		if (mtk_dsi_is_p26_cmd_panel(dsi))
+			dsi->p26_target_pll_clk = P26_PLL_CLK_PHASE_LOCKED;
+		dsi->p26_fast_resync_rem = 5U;
 		promoted_mode = true;
 		mtk_dsi_fill_te_diag_snapshot_locked(dsi, &promo_snap);
-		sched_pll = (dsi->ext && dsi->ext->params &&
-			     dsi->ext->params->pll_clk !=
-			     dsi->p26_target_pll_clk);
+		sched_pll = mtk_dsi_p26_need_pll_switch(dsi);
+	} else if (dsi->dcs45_valid) {
+		if (mtk_dsi_is_p26_cmd_panel(dsi) &&
+		    dsi->dcs45_vblank_anchor != 0 &&
+		    !dsi->p26_target_pll_clk) {
+			dsi->p26_target_pll_clk = P26_PLL_CLK_PHASE_LOCKED;
+			sched_pll = mtk_dsi_p26_need_pll_switch(dsi);
+		}
+		mtk_dsi_fill_te_diag_snapshot_locked(dsi, &promo_snap);
+	}
+
+	mtk_dsi_p26_clear_idle_wake_defer_locked(dsi);
+	deferred_te = mtk_dsi_p26_eval_deferred_te_locked(dsi, &gce_st);
+	if (dsi->vsync_timer_active &&
+	    !READ_ONCE(dsi->p26_shutdown_rails_off) &&
+	    mtk_dsi_p26_vsync_ready(dsi)) {
+		ktime_t target = mtk_dsi_calc_next_vsync_locked(
+			dsi, ktime_get(), 250000LL);
+
+		WRITE_ONCE(dsi->next_vsync_target, target);
+		hrtimer_start(&dsi->vsync_hrtimer, target,
+			      HRTIMER_MODE_ABS_HARD);
 	}
 
 	if (dsi->dsi_reg_accessible) {
@@ -2881,6 +3530,18 @@ static bool mtk_dsi_p26_lp_dcs_sync(struct mtk_dsi *dsi, bool send_0x35,
 		writel(saved_inten, dsi->regs + DSI_INTEN);
 	}
 	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+
+	if (deferred_te && mtk_crtc &&
+	    mtk_drm_top_clk_isr_get("dsi_sync_te")) {
+		if (mtk_crtc->gce_obj.client[CLIENT_CFG] &&
+		    mtk_crtc->gce_obj.client[CLIENT_CFG]->chan) {
+			cmdq_set_event(
+				mtk_crtc->gce_obj.client[CLIENT_CFG]->chan,
+				mtk_crtc->gce_obj.event[EVENT_TE]);
+		}
+		mtk_drm_top_clk_isr_put("dsi_sync_te");
+	}
+	preempt_enable();
 
 	if (need_strobe_cal) {
 		pr_info("[P26-TE-DIAG] DCS strobe(0x35=%d): 0x0E=0x%02x(%d hdr=0x%08x) 0x45=%u->%u(ret=%d/%d/%d hdr=0x%08x/0x%08x/0x%08x) valid=%d healthy=%d period=%lldns\n",
@@ -2898,21 +3559,322 @@ static bool mtk_dsi_p26_lp_dcs_sync(struct mtk_dsi *dsi, bool send_0x35,
 
 	if (promoted_mode)
 		mtk_dsi_log_te_diag(&promo_snap);
+	else if (promo_snap.period_ns > 0)
+		mtk_dsi_update_te_diag_silent(&promo_snap);
 	if (sched_pll)
 		schedule_work(&dsi->p26_pll_work);
 
 	return ddic_healthy;
 }
 
+static enum hrtimer_restart mtk_dsi_p26_porch_hrtimer_fn(struct hrtimer *timer)
+{
+	struct mtk_dsi *dsi = container_of(timer, struct mtk_dsi,
+					   p26_porch_hrtimer);
+	unsigned long flags;
+
+	spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+	if (!dsi->p26_porch_timer_active ||
+	    hrtimer_is_queued(timer) ||
+	    !dsi->trig_loop_active ||
+	    !READ_ONCE(dsi->output_en) ||
+	    READ_ONCE(dsi->p26_recovering) ||
+	    READ_ONCE(dsi->p26_shutdown_rails_off)) {
+		spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+		return HRTIMER_NORESTART;
+	}
+
+	WRITE_ONCE(dsi->p26_porch_timer_active, false);
+	queue_delayed_work(system_highpri_wq, &dsi->p26_resync_work, 0);
+	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+	return HRTIMER_NORESTART;
+}
+
+static void mtk_dsi_p26_resync_work_fn(struct work_struct *work)
+{
+	struct mtk_dsi *dsi = container_of(to_delayed_work(work),
+					   struct mtk_dsi,
+					   p26_resync_work);
+	struct mtk_drm_crtc *mtk_crtc;
+	unsigned long flags;
+	unsigned int lock_try, gce_try, gce_max_try;
+	u32 old_txrx, old_lccon, saved_inten;
+	u8 buf[2] = { 0, 0 };
+	u32 hdr = 0;
+	ktime_t now, t_sample = 0;
+	s64 min_since_te_ns, min_until_te_ns;
+	int ret;
+	bool got_lock = false;
+	bool gce_idle = false;
+	bool slope_clk;
+	bool deferred_te = false;
+	bool promoted_mode = false;
+	bool sched_pll = false;
+	bool refresh_diag = false;
+	bool did_snap = false;
+	struct p26_gce_dirty_state gce_st = { 0 };
+	struct p26_te_diag_snapshot snap = { 0 };
+
+	if (!mtk_dsi_is_p26_cmd_panel(dsi) ||
+	    READ_ONCE(dsi->p26_shutdown_rails_off) ||
+	    READ_ONCE(dsi->p26_recovering))
+		return;
+
+	mtk_crtc = dsi->ddp_comp.mtk_crtc;
+	if (!mtk_crtc)
+		return;
+
+	slope_clk = mtk_dsi_p26_at_slope_match_clk(dsi);
+	min_since_te_ns = slope_clk ? P26_PORCH_406_MIN_SINCE_TE_NS :
+				      P26_PORCH_MIN_SINCE_TE_NS;
+	min_until_te_ns = slope_clk ? P26_PORCH_406_MIN_UNTIL_TE_NS :
+				      P26_PORCH_MIN_UNTIL_TE_NS;
+
+	for (lock_try = 0; lock_try < 10; lock_try++) {
+		ktime_t next_t;
+		s64 lock_guard_ns = slope_clk ? 70000LL : 200000LL;
+
+		if (mutex_trylock(&mtk_crtc->lock)) {
+			got_lock = true;
+			break;
+		}
+		if (READ_ONCE(dsi->p26_shutdown_rails_off) ||
+		    READ_ONCE(dsi->p26_recovering) ||
+		    !READ_ONCE(dsi->trig_loop_active) ||
+		    !READ_ONCE(dsi->output_en))
+			break;
+		next_t = READ_ONCE(dsi->next_vsync_target);
+		if (next_t != 0 &&
+		    ktime_to_ns(ktime_sub(next_t, ktime_get())) <
+		    (min_until_te_ns + lock_guard_ns))
+			break;
+		if (slope_clk)
+			usleep_range(40, 60);
+		else
+			usleep_range(80, 120);
+	}
+	if (!got_lock) {
+		spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+		if (dsi->trig_loop_active && dsi->output_en &&
+		    !dsi->p26_recovering && !dsi->p26_shutdown_rails_off)
+			dsi->p26_resync_retry_soon = true;
+		spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+		return;
+	}
+
+	if (!mtk_crtc->enabled || mtk_drm_is_idle(&mtk_crtc->base) ||
+	    !READ_ONCE(dsi->output_en) || dsi->doze_enabled ||
+	    !READ_ONCE(dsi->trig_loop_active) ||
+	    !READ_ONCE(dsi->dsi_reg_accessible) || dsi->clk_refcnt <= 0 ||
+	    READ_ONCE(dsi->p26_recovering) ||
+	    READ_ONCE(dsi->p26_shutdown_rails_off) ||
+	    READ_ONCE(dsi->p26_ddic_dead)) {
+		mutex_unlock(&mtk_crtc->lock);
+		return;
+	}
+
+	slope_clk = mtk_dsi_p26_at_slope_match_clk(dsi);
+	min_since_te_ns = slope_clk ? P26_PORCH_406_MIN_SINCE_TE_NS :
+				      P26_PORCH_MIN_SINCE_TE_NS;
+	min_until_te_ns = slope_clk ? P26_PORCH_406_MIN_UNTIL_TE_NS :
+				      P26_PORCH_MIN_UNTIL_TE_NS;
+	gce_max_try = slope_clk ? 45U : 24U;
+
+	/*
+	 * Wait briefly for any asynchronous CLIENT_CFG / CLIENT_DSI_CFG
+	 * packet (e.g. atomic_flush IRQ_LEVEL_NORMAL or DSI_SET_BL queued
+	 * before we acquired mtk_crtc->lock), CLIENT_TRIG_LOOP's trailing
+	 * MTK_TRIG_FLAG_EOF write (CMD_HS_HFP_BLANKING_HS_EN clear), and
+	 * min_since_te_ns elapsed time to drain so GCE and CPU can never
+	 * touch DSI MMIO registers concurrently.
+	 */
+	for (gce_try = 0; gce_try < gce_max_try; gce_try++) {
+		ktime_t cur_t = ktime_get();
+		ktime_t last_te = READ_ONCE(dsi->last_gce_te_time);
+		ktime_t next_t = READ_ONCE(dsi->next_vsync_target);
+		bool since_te_ok =
+			(last_te == 0 ||
+			 ktime_to_ns(ktime_sub(cur_t, last_te)) >=
+			 min_since_te_ns);
+
+		if (since_te_ok &&
+		    !mtk_dsi_p26_cmdq_client_busy(
+			    mtk_crtc->gce_obj.client[CLIENT_CFG]) &&
+		    !mtk_dsi_p26_cmdq_client_busy(
+			    mtk_crtc->gce_obj.client[CLIENT_DSI_CFG]) &&
+		    !(readl(dsi->regs + DSI_INTSTA) & DSI_BUSY) &&
+		    !(readl(dsi->regs + DSI_CMD_TYPE1_HS) &
+		      CMD_HS_HFP_BLANKING_HS_EN) &&
+		    (readl(dsi->regs + DSI_STATE_DBG6) & 0x7fffU) == 0x0001U) {
+			gce_idle = true;
+			break;
+		}
+		if (next_t != 0 &&
+		    ktime_to_ns(ktime_sub(next_t, cur_t)) <
+		    (min_until_te_ns + 40000LL))
+			break;
+		udelay(20);
+	}
+	if (!gce_idle) {
+		spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+		dsi->p26_resync_retry_soon = true;
+		spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+		mutex_unlock(&mtk_crtc->lock);
+		return;
+	}
+
+	preempt_disable();
+	spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+	now = ktime_get();
+	if (!dsi->trig_loop_active || !dsi->output_en ||
+	    !dsi->dsi_reg_accessible || dsi->te_probe_active ||
+	    (dsi->p26_sync_mode != P26_SYNC_SCANLINE_PLL &&
+	     dsi->p26_sync_mode != P26_SYNC_SLOPE_MATCH_406) ||
+	    (readl(dsi->regs + DSI_MODE_CTRL) & MODE) != CMD_MODE) {
+		spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+		preempt_enable();
+		mutex_unlock(&mtk_crtc->lock);
+		return;
+	}
+
+	slope_clk = mtk_dsi_p26_at_slope_match_clk(dsi);
+	min_since_te_ns = slope_clk ? P26_PORCH_406_MIN_SINCE_TE_NS :
+				      P26_PORCH_MIN_SINCE_TE_NS;
+	min_until_te_ns = slope_clk ? P26_PORCH_406_MIN_UNTIL_TE_NS :
+				      P26_PORCH_MIN_UNTIL_TE_NS;
+
+	if ((dsi->last_gce_te_time != 0 &&
+	     ktime_to_ns(ktime_sub(now, dsi->last_gce_te_time)) <
+	     min_since_te_ns) ||
+	    (dsi->next_vsync_target != 0 &&
+	     ktime_to_ns(ktime_sub(dsi->next_vsync_target, now)) <
+	     min_until_te_ns) ||
+	    (readl(dsi->regs + DSI_INTSTA) & DSI_BUSY) ||
+	    (readl(dsi->regs + DSI_CMD_TYPE1_HS) & CMD_HS_HFP_BLANKING_HS_EN) ||
+	    (readl(dsi->regs + DSI_STATE_DBG6) & 0x7fffU) != 0x0001U) {
+		dsi->p26_resync_retry_soon = true;
+		spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+		preempt_enable();
+		mutex_unlock(&mtk_crtc->lock);
+		return;
+	}
+
+	WRITE_ONCE(dsi->p26_lprx_active, true);
+	dsi->p26_lprx_deferred_te = false;
+	saved_inten = readl(dsi->regs + DSI_INTEN);
+	writel(0, dsi->regs + DSI_INTEN);
+	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+
+	old_txrx = readl(dsi->regs + DSI_TXRX_CTRL);
+	old_lccon = readl(dsi->regs + DSI_PHY_LCCON);
+	if (old_txrx & EXT_TE_EN)
+		writel(old_txrx & ~EXT_TE_EN, dsi->regs + DSI_TXRX_CTRL);
+	if (old_lccon & LC_HS_TX_EN) {
+		writel(old_lccon & ~LC_HS_TX_EN, dsi->regs + DSI_PHY_LCCON);
+		udelay(30);
+	}
+
+	ret = mtk_dsi_p26_lp_rx_fast(dsi, 0x45, buf, 2, &t_sample, &hdr);
+
+	mtk_dsi_cmdq_size_sel(dsi);
+	writel(~(CMD_DONE_INT_FLAG | LPRX_RD_RDY_INT_FLAG),
+	       dsi->regs + DSI_INTSTA);
+	writel(old_lccon, dsi->regs + DSI_PHY_LCCON);
+	if (old_lccon & LC_HS_TX_EN)
+		udelay(15);
+	writel(old_txrx, dsi->regs + DSI_TXRX_CTRL);
+
+	if (READ_ONCE(dsi->p26_lprx_deferred_te))
+		mtk_dsi_p26_probe_gce_dirty_prelock(mtk_crtc, &gce_st);
+
+	spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+	WRITE_ONCE(dsi->p26_lprx_active, false);
+	if (ret >= 2) {
+		u16 sl = ((u16)buf[0] << 8) | buf[1];
+
+		if (sl < P26_DCS45_MAX_VALID_SL) {
+			mtk_dsi_p26_apply_dcs45_sample_locked(
+				dsi, sl, t_sample, true, true, false,
+				&did_snap);
+			if (dsi->dcs45_valid && dsi->dcs45_vblank_anchor != 0 &&
+			    dsi->te_probe_done &&
+			    dsi->p26_sync_mode == P26_SYNC_SLOPE_MATCH_406) {
+				dsi->p26_sync_mode = P26_SYNC_SCANLINE_PLL;
+				dsi->te_vblank_locked = true;
+				dsi->vsync_period_ns = dsi->dcs45_period_ns;
+				dsi->te_vblank_anchor =
+					dsi->dcs45_vblank_anchor;
+				dsi->p26_target_pll_clk =
+					P26_PLL_CLK_PHASE_LOCKED;
+				dsi->p26_fast_resync_rem = 5U;
+				promoted_mode = true;
+				sched_pll = mtk_dsi_p26_need_pll_switch(dsi);
+			}
+			mtk_dsi_fill_te_diag_snapshot_locked(dsi, &snap);
+			refresh_diag = true;
+		} else {
+			dsi->p26_resync_retry_soon = true;
+		}
+	} else {
+		dsi->p26_resync_retry_soon = true;
+	}
+
+	deferred_te = mtk_dsi_p26_eval_deferred_te_locked(dsi, &gce_st);
+	if ((did_snap || promoted_mode || deferred_te) &&
+	    dsi->vsync_timer_active &&
+	    !READ_ONCE(dsi->p26_shutdown_rails_off) &&
+	    mtk_dsi_p26_vsync_ready(dsi)) {
+		ktime_t target = mtk_dsi_calc_next_vsync_locked(
+			dsi, ktime_get(), 250000LL);
+
+		WRITE_ONCE(dsi->next_vsync_target, target);
+		hrtimer_start(&dsi->vsync_hrtimer, target,
+			      HRTIMER_MODE_ABS_HARD);
+	}
+
+	if (dsi->dsi_reg_accessible) {
+		if (dsi->te_probe_active ||
+		    dsi->p26_sync_mode == P26_SYNC_HW_60HZ)
+			saved_inten |= TE_RDY_INT_FLAG;
+		else
+			saved_inten &= ~TE_RDY_INT_FLAG;
+		writel(saved_inten, dsi->regs + DSI_INTEN);
+	}
+	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+
+	if (deferred_te && mtk_drm_top_clk_isr_get("dsi_porch_te")) {
+		if (mtk_crtc->gce_obj.client[CLIENT_CFG] &&
+		    mtk_crtc->gce_obj.client[CLIENT_CFG]->chan) {
+			cmdq_set_event(
+				mtk_crtc->gce_obj.client[CLIENT_CFG]->chan,
+				mtk_crtc->gce_obj.event[EVENT_TE]);
+		}
+		mtk_drm_top_clk_isr_put("dsi_porch_te");
+	}
+	preempt_enable();
+
+	mutex_unlock(&mtk_crtc->lock);
+
+	if (promoted_mode)
+		mtk_dsi_log_te_diag(&snap);
+	else if (refresh_diag)
+		mtk_dsi_update_te_diag_silent(&snap);
+	if (sched_pll)
+		schedule_work(&dsi->p26_pll_work);
+}
+
 static void mtk_dsi_p26_pll_work_fn(struct work_struct *work)
 {
 	struct mtk_dsi *dsi = container_of(work, struct mtk_dsi, p26_pll_work);
 	struct mtk_drm_crtc *mtk_crtc;
-	unsigned int target_pll, rate;
+	unsigned int target_pll, rate, old_data_rate, old_hw_pll;
+	u32 old_data_phy_cycle;
+	bool switched_hw;
 
-	mtk_crtc = dsi->is_slave ?
-		(dsi->master_dsi ? dsi->master_dsi->ddp_comp.mtk_crtc : NULL) :
-		dsi->ddp_comp.mtk_crtc;
+	if (!mtk_dsi_is_p26_cmd_panel(dsi))
+		return;
+
+	mtk_crtc = dsi->ddp_comp.mtk_crtc;
 	if (!mtk_crtc || !dsi->ext || !dsi->ext->params)
 		return;
 
@@ -2931,36 +3893,78 @@ static void mtk_dsi_p26_pll_work_fn(struct work_struct *work)
 
 	rate = target_pll * 2U;
 	if (dsi->ext->params->pll_clk == target_pll &&
-	    dsi->data_rate == rate) {
+	    dsi->data_rate == rate &&
+	    READ_ONCE(dsi->p26_hw_pll_clk) == target_pll) {
 		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
 		return;
 	}
 
+	switched_hw = (dsi->clk_refcnt <= 0 ||
+		       !READ_ONCE(dsi->dsi_reg_accessible));
+	if (mtk_crtc->enabled && !mtk_drm_is_idle(&mtk_crtc->base) &&
+	    READ_ONCE(dsi->trig_loop_active) &&
+	    READ_ONCE(dsi->dsi_reg_accessible) &&
+	    dsi->clk_refcnt > 0 &&
+	    mtk_crtc->gce_obj.client[CLIENT_CFG]) {
+		struct cmdq_pkt *cmdq_handle = NULL;
+		int flush_ret;
+
+		mtk_crtc_pkt_create(&cmdq_handle, &mtk_crtc->base,
+				    mtk_crtc->gce_obj.client[CLIENT_CFG]);
+		if (!IS_ERR_OR_NULL(cmdq_handle)) {
+			old_data_rate = dsi->data_rate;
+			old_hw_pll = READ_ONCE(dsi->p26_hw_pll_clk);
+			old_data_phy_cycle = dsi->data_phy_cycle;
+			dsi->data_rate = rate;
+			if (target_pll < P26_PLL_CLK_PHASE_LOCKED)
+				WRITE_ONCE(dsi->p26_hw_pll_clk, target_pll);
+			mtk_mipi_tx_pll_rate_set_adpt(dsi->phy, rate);
+			cmdq_pkt_wait_no_clear(
+				cmdq_handle,
+				mtk_crtc->gce_obj.event[EVENT_STREAM_EOF]);
+			cmdq_pkt_clear_event(
+				cmdq_handle,
+				mtk_crtc->gce_obj.event[EVENT_STREAM_BLOCK]);
+			cmdq_pkt_wfe(
+				cmdq_handle,
+				mtk_crtc->gce_obj.event[EVENT_CABC_EOF]);
+			mtk_dsi_poll_for_idle(dsi, cmdq_handle);
+			mtk_mipi_tx_pll_rate_switch_gce(dsi->phy, cmdq_handle,
+							rate);
+			mtk_dsi_phy_timconfig(dsi, cmdq_handle);
+			cmdq_pkt_set_event(
+				cmdq_handle,
+				mtk_crtc->gce_obj.event[EVENT_CABC_EOF]);
+			cmdq_pkt_set_event(
+				cmdq_handle,
+				mtk_crtc->gce_obj.event[EVENT_STREAM_BLOCK]);
+			flush_ret = cmdq_pkt_flush(cmdq_handle);
+			cmdq_pkt_destroy(cmdq_handle);
+			if (flush_ret < 0) {
+				unsigned int restore_rate =
+					old_data_rate ? old_data_rate :
+					(dsi->ext->params->pll_clk * 2U);
+
+				dsi->data_rate = old_data_rate;
+				dsi->data_phy_cycle = old_data_phy_cycle;
+				WRITE_ONCE(dsi->p26_hw_pll_clk, old_hw_pll);
+				mtk_mipi_tx_pll_rate_set_adpt(dsi->phy,
+							      restore_rate);
+			} else {
+				switched_hw = true;
+			}
+		}
+	}
+	if (!switched_hw) {
+		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
+		return;
+	}
 	dsi->ext->params->pll_clk = target_pll;
 	dsi->ext->params->data_rate = rate;
 	dsi->ext->params->data_rate_khz = rate * 1000U;
 	dsi->data_rate = rate;
 	mtk_mipi_tx_pll_rate_set_adpt(dsi->phy, rate);
-
-	if (mtk_crtc->enabled && !mtk_drm_is_idle(&mtk_crtc->base) &&
-	    READ_ONCE(dsi->dsi_reg_accessible) &&
-	    dsi->clk_refcnt > 0 &&
-	    mtk_crtc->gce_obj.client[CLIENT_CFG]) {
-		struct cmdq_pkt *cmdq_handle = NULL;
-
-		mtk_crtc_pkt_create(&cmdq_handle, &mtk_crtc->base,
-				    mtk_crtc->gce_obj.client[CLIENT_CFG]);
-		if (!IS_ERR_OR_NULL(cmdq_handle)) {
-			cmdq_pkt_wait_no_clear(
-				cmdq_handle,
-				mtk_crtc->gce_obj.event[EVENT_STREAM_EOF]);
-			mtk_mipi_tx_pll_rate_switch_gce(dsi->phy, cmdq_handle,
-							rate);
-			mtk_dsi_phy_timconfig(dsi, cmdq_handle);
-			cmdq_pkt_flush(cmdq_handle);
-			cmdq_pkt_destroy(cmdq_handle);
-		}
-	}
+	WRITE_ONCE(dsi->p26_hw_pll_clk, target_pll);
 	DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
 
 	pr_info("[P26-TE-DIAG] Applied DSI PLL=%u MHz (%u Mbps/lane)\n",
@@ -3017,12 +4021,12 @@ static void mtk_dsi_emit_vsync_tick(struct mtk_dsi *dsi, ktime_t now,
 		    panel_ext->params->doze_delay && doze_enabled) {
 			doze_wait = panel_ext->params->doze_delay;
 			if (doze_cnt % doze_wait == 0) {
-				mtk_crtc_vblank_irq(&mtk_crtc->base);
+				mtk_crtc_vblank_irq_ts(&mtk_crtc->base, now);
 				doze_cnt = 0;
 			}
 			doze_cnt++;
 		} else {
-			mtk_crtc_vblank_irq(&mtk_crtc->base);
+			mtk_crtc_vblank_irq_ts(&mtk_crtc->base, now);
 		}
 	}
 }
@@ -3035,41 +4039,126 @@ static void mtk_dsi_fill_te_diag_snapshot_locked(
 	snap->dcs0e_ret = dsi->dcs0e_ret;
 	snap->sl1 = dsi->dcs45_sl1;
 	snap->sl2 = dsi->dcs45_sl2;
+	snap->vtot = dsi->dcs45_vtotal ?
+		     dsi->dcs45_vtotal : P26_DCS45_DEFAULT_VTOTAL;
 	snap->edges = dsi->te_probe_edges;
 	snap->cands = dsi->te_cand_cnt;
 	snap->target_pll = dsi->p26_target_pll_clk;
 	snap->recover_cnt = dsi->p26_cold_recover_cnt;
+	snap->resync_cnt = dsi->p26_resync_cnt;
+	snap->snap_cnt = dsi->p26_snap_cnt;
 	snap->min_ns = (dsi->te_min_delta_ns == LLONG_MAX) ?
 		       0 : dsi->te_min_delta_ns;
 	snap->max_ns = dsi->te_max_delta_ns;
 	snap->period_ns = dsi->vsync_period_ns;
 	snap->gap_thresh_ns = dsi->locked_gap_thresh_ns;
+	snap->last_err_ns = dsi->p26_last_err_ns;
+	snap->max_abs_err_ns = dsi->p26_max_abs_err_ns;
+}
+
+static bool mtk_dsi_p26_apply_cached_te_mode_locked(
+	struct mtk_dsi *dsi, struct p26_te_diag_snapshot *snap,
+	bool *need_pll_work)
+{
+	if (dsi->te_probe_done || !dsi->p26_boot_te_probed ||
+	    dsi->p26_detected_te_mode != P26_SYNC_SCANLINE_PLL)
+		return false;
+
+	dsi->te_probe_done = true;
+	dsi->te_probe_active = false;
+	if (dsi->dcs45_valid && dsi->dcs45_vblank_anchor != 0) {
+		dsi->p26_sync_mode = P26_SYNC_SCANLINE_PLL;
+		dsi->te_vblank_locked = true;
+		dsi->vsync_period_ns = dsi->dcs45_period_ns;
+		dsi->te_vblank_anchor = dsi->dcs45_vblank_anchor;
+		dsi->p26_target_pll_clk = P26_PLL_CLK_PHASE_LOCKED;
+	} else {
+		dsi->p26_sync_mode = P26_SYNC_SLOPE_MATCH_406;
+		dsi->te_vblank_locked = false;
+		dsi->vsync_period_ns = dsi->dcs45_locked_period_ns ?
+				       dsi->dcs45_locked_period_ns :
+				       16666667LL;
+		dsi->p26_target_pll_clk = P26_PLL_CLK_SLOPE_MATCH;
+	}
+	dsi->p26_fast_resync_rem = 5U;
+	if (dsi->dsi_reg_accessible)
+		writel(readl(dsi->regs + DSI_INTEN) & ~TE_RDY_INT_FLAG,
+		       dsi->regs + DSI_INTEN);
+	if (snap)
+		mtk_dsi_fill_te_diag_snapshot_locked(dsi, snap);
+	if (need_pll_work)
+		*need_pll_work = mtk_dsi_p26_need_pll_switch(dsi);
+	return true;
+}
+
+static void mtk_dsi_rearm_te_probe_locked(struct mtk_dsi *dsi, bool enable_irq)
+{
+	ktime_t now = ktime_get();
+
+	dsi->p26_sync_mode = P26_SYNC_PROBING;
+	dsi->te_probe_active = true;
+	dsi->te_probe_edges = 0;
+	dsi->te_probe_max_edges = 4200;
+	dsi->te_probe_start = now;
+	dsi->te_probe_deadline = ktime_add_ns(now, 85000000LL);
+	dsi->te_first_edge = 0;
+	dsi->te_last_edge = 0;
+	dsi->te_min_delta_ns = LLONG_MAX;
+	dsi->te_max_delta_ns = 0;
+	dsi->te_cand_cnt = 0;
+	if (dsi->dcs45_valid && dsi->dcs45_vblank_anchor != 0) {
+		dsi->te_vblank_locked = true;
+		dsi->vsync_period_ns = dsi->dcs45_period_ns;
+		dsi->te_vblank_anchor = dsi->dcs45_vblank_anchor;
+	}
+	if (dsi->dsi_reg_accessible) {
+		writel(~TE_RDY_INT_FLAG, dsi->regs + DSI_INTSTA);
+		if (enable_irq)
+			writel(readl(dsi->regs + DSI_INTEN) | TE_RDY_INT_FLAG,
+			       dsi->regs + DSI_INTEN);
+	}
 }
 
 static void mtk_dsi_finish_te_probe_locked(struct mtk_dsi *dsi,
 					   struct p26_te_diag_snapshot *snap,
 					   bool *need_pll_work)
 {
+	bool is_p26 = mtk_dsi_is_p26_cmd_panel(dsi);
 	bool matched_gap = false;
 	int i, j, k;
 
 	dsi->te_probe_active = false;
 	dsi->te_probe_done = true;
 
-	/* Branch A1: Clean ~60 Hz single-edge V-Blank TE on GPIO 83 */
-	if (dsi->te_probe_edges >= 3 && dsi->te_probe_edges <= 8 &&
-	    dsi->te_min_delta_ns >= 14000000LL &&
-	    dsi->te_max_delta_ns <= 19500000LL) {
-		s64 span_ns = ktime_to_ns(
-			ktime_sub(dsi->te_last_edge, dsi->te_first_edge));
+	/* Branch A1: Clean single-edge V-Blank TE on GPIO 83 */
+	{
+		s64 nom_p = (dsi->vsync_period_ns >= 4000000LL &&
+			     dsi->vsync_period_ns <= 50000000LL) ?
+			    dsi->vsync_period_ns : 16666667LL;
+		s64 min_d = is_p26 ? 14000000LL : div_s64(nom_p * 4, 5);
+		s64 max_d = is_p26 ? 19500000LL : div_s64(nom_p * 6, 5);
+		unsigned int max_e = is_p26 ? 8U :
+				     ((unsigned int)div_u64(110000000ULL,
+							    (u64)min_d) + 2U);
 
-		dsi->p26_sync_mode = P26_SYNC_HW_60HZ;
-		dsi->te_vblank_locked = true;
-		dsi->vsync_period_ns = (s64)div_u64(
-			(u64)span_ns, dsi->te_probe_edges - 1U);
-		dsi->te_vblank_anchor = dsi->te_last_edge;
-		dsi->p26_target_pll_clk = P26_PLL_CLK_PHASE_LOCKED;
-		goto out_cfg_irq;
+		if (dsi->te_probe_edges >= 3 &&
+		    dsi->te_probe_edges <= max_e &&
+		    dsi->te_min_delta_ns >= min_d &&
+		    dsi->te_max_delta_ns <= max_d) {
+			s64 span_ns = ktime_to_ns(
+				ktime_sub(dsi->te_last_edge,
+					  dsi->te_first_edge));
+
+			dsi->p26_sync_mode = P26_SYNC_HW_60HZ;
+			dsi->te_vblank_locked = true;
+			dsi->vsync_period_ns = (s64)div_u64(
+				(u64)span_ns, dsi->te_probe_edges - 1U);
+			dsi->te_vblank_anchor = dsi->te_last_edge;
+			if (is_p26)
+				dsi->p26_target_pll_clk =
+					P26_PLL_CLK_PHASE_LOCKED;
+			goto out_cfg_irq;
+		}
 	}
 
 	/* Branch A2: High-rate pulse train or burst TE with periodic V-Blank gap */
@@ -3097,8 +4186,9 @@ static void mtk_dsi_finish_te_probe_locked(struct mtk_dsi *dsi,
 					dsi->te_vblank_anchor = dsi->te_cand_t[k];
 					dsi->locked_gap_thresh_ns = max_t(
 						s64, 38000LL, (min_g * 3) >> 2);
-					dsi->p26_target_pll_clk =
-						P26_PLL_CLK_PHASE_LOCKED;
+					if (is_p26)
+						dsi->p26_target_pll_clk =
+							P26_PLL_CLK_PHASE_LOCKED;
 					matched_gap = true;
 					break;
 				}
@@ -3124,8 +4214,9 @@ static void mtk_dsi_finish_te_probe_locked(struct mtk_dsi *dsi,
 					dsi->locked_gap_thresh_ns = max_t(
 						s64, 38000LL,
 						(min(g1, g2) * 3) >> 2);
-					dsi->p26_target_pll_clk =
-						P26_PLL_CLK_PHASE_LOCKED;
+					if (is_p26)
+						dsi->p26_target_pll_clk =
+							P26_PLL_CLK_PHASE_LOCKED;
 					matched_gap = true;
 					break;
 				}
@@ -3137,22 +4228,35 @@ static void mtk_dsi_finish_te_probe_locked(struct mtk_dsi *dsi,
 		goto out_cfg_irq;
 
 	/* Branch B1: Gapless ~41.25 kHz TE + valid DCS 0x45 scanline phase anchor */
-	if (dsi->dcs45_valid && dsi->dcs45_vblank_anchor != 0) {
+	if (is_p26 && dsi->dcs45_valid && dsi->dcs45_vblank_anchor != 0) {
 		dsi->p26_sync_mode = P26_SYNC_SCANLINE_PLL;
 		dsi->te_vblank_locked = true;
 		dsi->vsync_period_ns = dsi->dcs45_period_ns;
 		dsi->te_vblank_anchor = dsi->dcs45_vblank_anchor;
 		dsi->p26_target_pll_clk = P26_PLL_CLK_PHASE_LOCKED;
+		dsi->p26_fast_resync_rem = 5U;
 		goto out_cfg_irq;
 	}
 
-	/* Branch B2: Slope-matched 406 MHz (>60 Hz margin, <4.7% velocity delta) */
+	/* Branch B2: Slope-matched 406 MHz on P26; unmodified period on non-P26 */
 	dsi->p26_sync_mode = P26_SYNC_SLOPE_MATCH_406;
 	dsi->te_vblank_locked = false;
-	dsi->vsync_period_ns = 16666667LL;
-	dsi->p26_target_pll_clk = P26_PLL_CLK_SLOPE_MATCH;
+	if (is_p26) {
+		dsi->vsync_period_ns = dsi->dcs45_locked_period_ns ?
+				       dsi->dcs45_locked_period_ns :
+				       16666667LL;
+		dsi->p26_target_pll_clk = P26_PLL_CLK_SLOPE_MATCH;
+		dsi->p26_fast_resync_rem = 5U;
+	}
 
 out_cfg_irq:
+	if (is_p26 && dsi->te_probe_edges > 0) {
+		dsi->p26_boot_te_probed = true;
+		dsi->p26_detected_te_mode =
+			(dsi->p26_sync_mode == P26_SYNC_SLOPE_MATCH_406) ?
+			P26_SYNC_SCANLINE_PLL : dsi->p26_sync_mode;
+	}
+
 	if (dsi->dsi_reg_accessible) {
 		u32 inten = readl(dsi->regs + DSI_INTEN);
 
@@ -3166,27 +4270,45 @@ out_cfg_irq:
 	if (snap)
 		mtk_dsi_fill_te_diag_snapshot_locked(dsi, snap);
 
-	if (need_pll_work) {
-		*need_pll_work = (dsi->ext && dsi->ext->params &&
-				  dsi->ext->params->pll_clk !=
-				  dsi->p26_target_pll_clk);
-	}
+	if (need_pll_work)
+		*need_pll_work = mtk_dsi_p26_need_pll_switch(dsi);
 }
 
 static DEFINE_SPINLOCK(p26_te_diag_lock);
-static char p26_te_diag_str[224] = "uninitialized";
+static char p26_te_diag_str[256] = "uninitialized";
 module_param_string(p26_te_diag, p26_te_diag_str, sizeof(p26_te_diag_str), 0444);
+
+static void mtk_dsi_format_te_diag(const struct p26_te_diag_snapshot *s,
+				   char *buf, size_t len)
+{
+	scnprintf(buf, len,
+		  "mode=%u edges=%u min=%lld max=%lld cands=%u gap_thr=%lld period=%lld pll=%u dcs0e=0x%02x(%d) sl=%u->%u vtot=%u sync=%u snap=%u err_us=%lld max_err_us=%lld rec=%u",
+		  s->mode, s->edges, s->min_ns, s->max_ns, s->cands,
+		  s->gap_thresh_ns, s->period_ns, s->target_pll,
+		  s->dcs0e, s->dcs0e_ret, s->sl1, s->sl2, s->vtot,
+		  s->resync_cnt, s->snap_cnt,
+		  div_s64(s->last_err_ns, 1000),
+		  div_s64(s->max_abs_err_ns, 1000),
+		  s->recover_cnt);
+}
+
+static void mtk_dsi_update_te_diag_silent(const struct p26_te_diag_snapshot *s)
+{
+	char local_buf[sizeof(p26_te_diag_str)];
+	unsigned long flags;
+
+	mtk_dsi_format_te_diag(s, local_buf, sizeof(local_buf));
+	spin_lock_irqsave(&p26_te_diag_lock, flags);
+	strscpy(p26_te_diag_str, local_buf, sizeof(p26_te_diag_str));
+	spin_unlock_irqrestore(&p26_te_diag_lock, flags);
+}
 
 static void mtk_dsi_log_te_diag(const struct p26_te_diag_snapshot *s)
 {
 	char local_buf[sizeof(p26_te_diag_str)];
 	unsigned long flags;
 
-	scnprintf(local_buf, sizeof(local_buf),
-		  "mode=%u edges=%u min=%lld max=%lld cands=%u gap_thr=%lld period=%lld pll=%u dcs0e=0x%02x(%d) sl=%u->%u rec=%u",
-		  s->mode, s->edges, s->min_ns, s->max_ns, s->cands,
-		  s->gap_thresh_ns, s->period_ns, s->target_pll,
-		  s->dcs0e, s->dcs0e_ret, s->sl1, s->sl2, s->recover_cnt);
+	mtk_dsi_format_te_diag(s, local_buf, sizeof(local_buf));
 	spin_lock_irqsave(&p26_te_diag_lock, flags);
 	strscpy(p26_te_diag_str, local_buf, sizeof(p26_te_diag_str));
 	spin_unlock_irqrestore(&p26_te_diag_lock, flags);
@@ -3208,10 +4330,19 @@ static void mtk_dsi_handle_cmd_te_irq(struct mtk_dsi *dsi)
 	now = ktime_get();
 
 	if (dsi->p26_sync_mode == P26_SYNC_HW_60HZ && !dsi->te_probe_active) {
+		bool is_p26 = mtk_dsi_is_p26_cmd_panel(dsi);
+		s64 nom_p = (dsi->vsync_period_ns >= 4000000LL &&
+			     dsi->vsync_period_ns <= 50000000LL) ?
+			    dsi->vsync_period_ns : 16666667LL;
+		s64 fuse_ns = is_p26 ? 5000000LL :
+				       min_t(s64, 5000000LL, nom_p >> 1);
+		s64 min_d = is_p26 ? 14000000LL : div_s64(nom_p * 4, 5);
+		s64 max_d = is_p26 ? 19500000LL : div_s64(nom_p * 6, 5);
+
 		if (dsi->te_last_edge != 0)
 			delta_ns = ktime_to_ns(ktime_sub(now, dsi->te_last_edge));
 		/* Safety fuse: immediately suppress unexpected high-rate bursts */
-		if (delta_ns > 0 && delta_ns < 5000000LL) {
+		if (delta_ns > 0 && delta_ns < fuse_ns) {
 			dsi->p26_sync_mode = P26_SYNC_TE_GAP_PLL;
 			if (dsi->dsi_reg_accessible)
 				writel(readl(dsi->regs + DSI_INTEN) &
@@ -3220,7 +4351,7 @@ static void mtk_dsi_handle_cmd_te_irq(struct mtk_dsi *dsi)
 			spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
 			return;
 		}
-		if (delta_ns >= 14000000LL && delta_ns <= 19500000LL)
+		if (delta_ns >= min_d && delta_ns <= max_d)
 			dsi->vsync_period_ns =
 				(dsi->vsync_period_ns * 3 + delta_ns) >> 2;
 		dsi->te_last_edge = now;
@@ -3229,6 +4360,18 @@ static void mtk_dsi_handle_cmd_te_irq(struct mtk_dsi *dsi)
 		set_gce_te = dsi->trig_loop_active &&
 			     dsi->dsi_reg_accessible &&
 			     !READ_ONCE(dsi->p26_recovering);
+		if (emit_hw_tick) {
+			struct mtk_drm_crtc *hw_crtc = dsi->is_slave ?
+				(dsi->master_dsi ?
+				 dsi->master_dsi->ddp_comp.mtk_crtc : NULL) :
+				dsi->ddp_comp.mtk_crtc;
+
+			dsi->last_vsync_emit_time = now;
+			if (mtk_dsi_p26_has_sf_consumer(hw_crtc, NULL, NULL))
+				dsi->last_sf_sample_time = now;
+		}
+		if (set_gce_te)
+			WRITE_ONCE(dsi->last_gce_te_time, now);
 		spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
 		if (emit_hw_tick)
 			mtk_dsi_emit_vsync_tick(dsi, now, set_gce_te);
@@ -3334,45 +4477,98 @@ static void mtk_dsi_handle_cmd_te_irq(struct mtk_dsi *dsi)
 static ktime_t mtk_dsi_calc_next_vsync_locked(struct mtk_dsi *dsi, ktime_t now,
 					      s64 min_lead_ns)
 {
+	bool is_p26 = mtk_dsi_is_p26_cmd_panel(dsi);
 	s64 period_ns = dsi->vsync_period_ns;
+	ktime_t next_exp;
 
-	if (period_ns < 15000000LL || period_ns > 18500000LL)
+	if (is_p26) {
+		if (period_ns < 15000000LL || period_ns > 18500000LL)
+			period_ns = 16666667LL;
+	} else if (period_ns < 4000000LL || period_ns > 50000000LL) {
 		period_ns = 16666667LL;
+	}
 
 	if (dsi->te_vblank_locked && dsi->te_vblank_anchor != 0) {
 		s64 diff_ns = ktime_to_ns(ktime_sub(now, dsi->te_vblank_anchor));
 
 		if (diff_ns >= 0) {
 			u64 k = div_u64((u64)diff_ns, (u64)period_ns) + 1ULL;
-			ktime_t next_exp = ktime_add_ns(
+
+			next_exp = ktime_add_ns(
 				dsi->te_vblank_anchor, k * (u64)period_ns);
+		} else {
+			u64 back_k = div_u64((u64)(-diff_ns), (u64)period_ns);
 
-			if (ktime_to_ns(ktime_sub(next_exp, now)) < min_lead_ns)
-				next_exp = ktime_add_ns(next_exp, period_ns);
-			return next_exp;
+			next_exp = ktime_sub_ns(
+				dsi->te_vblank_anchor, back_k * (u64)period_ns);
 		}
-		if (ktime_to_ns(ktime_sub(dsi->te_vblank_anchor, now)) >=
-		    min_lead_ns)
-			return dsi->te_vblank_anchor;
-		return ktime_add_ns(dsi->te_vblank_anchor, period_ns);
-	}
-
-	if (dsi->next_vsync_target != 0) {
+		while (ktime_to_ns(ktime_sub(next_exp, now)) < min_lead_ns)
+			next_exp = ktime_add_ns(next_exp, (u64)period_ns);
+	} else if (dsi->next_vsync_target != 0) {
 		s64 diff_ns = ktime_to_ns(ktime_sub(now, dsi->next_vsync_target));
 
 		if (diff_ns >= 0) {
 			u64 k = div_u64((u64)diff_ns, (u64)period_ns) + 1ULL;
-			ktime_t next_exp = ktime_add_ns(
-				dsi->next_vsync_target, k * (u64)period_ns);
 
-			if (ktime_to_ns(ktime_sub(next_exp, now)) < min_lead_ns)
-				next_exp = ktime_add_ns(next_exp, period_ns);
-			return next_exp;
+			next_exp = ktime_add_ns(
+				dsi->next_vsync_target, k * (u64)period_ns);
+			while (ktime_to_ns(ktime_sub(next_exp, now)) <
+			       min_lead_ns)
+				next_exp = ktime_add_ns(next_exp,
+							(u64)period_ns);
+		} else {
+			next_exp = dsi->next_vsync_target;
 		}
-		return dsi->next_vsync_target;
+	} else {
+		next_exp = ktime_add_ns(now, 1000000LL);
 	}
 
-	return ktime_add_ns(now, 1000000LL);
+	/*
+	 * On P26, enforce minimum inter-VSync spacing (>= 85% of period on the
+	 * emitted grid timestamp, staying safely above SurfaceFlinger
+	 * VSyncPredictor::validate()'s inclusive 20..80% outlier rejection band
+	 * even under integer truncation or modelSlope drift) and minimum GCE
+	 * EVENT_TE frame-transfer spacing (>=13.20 ms at 494 MHz, >=15.55 ms
+	 * at 406 MHz). Clamp minor IRQ-jitter shortfalls (<= period/6, <16.7%)
+	 * smoothly instead of skipping an entire frame to 30 Hz.
+	 */
+	if (is_p26 && dsi->last_gce_te_time != 0) {
+		bool slope_clk = mtk_dsi_p26_at_slope_match_clk(dsi);
+		s64 min_te_gap_ns = slope_clk ? 15550000LL : 13200000LL;
+		ktime_t min_te_t = ktime_add_ns(dsi->last_gce_te_time,
+						(u64)min_te_gap_ns);
+
+		if (ktime_before(next_exp, min_te_t)) {
+			s64 shortfall_ns =
+				ktime_to_ns(ktime_sub(min_te_t, next_exp));
+
+			if (slope_clk || shortfall_ns <= div_s64(period_ns, 6))
+				next_exp = min_te_t;
+			else
+				while (ktime_before(next_exp, min_te_t))
+					next_exp = ktime_add_ns(
+						next_exp, (u64)period_ns);
+		}
+	}
+	if (is_p26 && dsi->last_vsync_emit_time != 0) {
+		s64 min_gap_ns = div_s64(period_ns * 17, 20);
+		ktime_t min_gap_t = ktime_add_ns(dsi->last_vsync_emit_time,
+						 (u64)min_gap_ns);
+
+		if (ktime_before(next_exp, min_gap_t)) {
+			s64 gap_shortfall_ns =
+				ktime_to_ns(ktime_sub(min_gap_t, next_exp));
+
+			if (gap_shortfall_ns <= div_s64(period_ns, 6))
+				next_exp = min_gap_t;
+			else
+				while (ktime_before(next_exp, min_gap_t))
+					next_exp = ktime_add_ns(
+						next_exp, (u64)period_ns);
+		}
+	}
+
+	return next_exp;
 }
 
 static enum hrtimer_restart mtk_dsi_vsync_hrtimer_fn(struct hrtimer *timer)
@@ -3380,19 +4576,32 @@ static enum hrtimer_restart mtk_dsi_vsync_hrtimer_fn(struct hrtimer *timer)
 	struct mtk_dsi *dsi = container_of(timer, struct mtk_dsi, vsync_hrtimer);
 	struct mtk_drm_crtc *mtk_crtc;
 	unsigned long flags;
-	ktime_t now, next_exp;
+	ktime_t now, sched_exp, tick_ts, next_exp;
+	bool is_p26 = mtk_dsi_is_p26_cmd_panel(dsi);
 	bool log_diag = false;
 	bool sched_pll = false;
 	bool emit_tick = true;
 	bool set_gce_te = false;
+	bool kick_vblank_wq = false;
+	bool expire_vblank_timer = false;
+	bool vblank_has_waiter = false;
+	bool sf_has_consumer = false;
+	bool defer_idle_wake = false;
+	struct timer_list *vblank_disable_timer = NULL;
+	struct p26_gce_dirty_state gce_st = { 0 };
 	struct p26_te_diag_snapshot snap = { 0 };
 
 	mtk_crtc = dsi->is_slave ?
 		(dsi->master_dsi ? dsi->master_dsi->ddp_comp.mtk_crtc : NULL) :
 		dsi->ddp_comp.mtk_crtc;
+	sf_has_consumer = mtk_dsi_p26_has_sf_consumer(mtk_crtc,
+						      &vblank_has_waiter,
+						      &vblank_disable_timer);
+	if (is_p26 && READ_ONCE(dsi->trig_loop_active))
+		mtk_dsi_p26_probe_gce_dirty_prelock(mtk_crtc, &gce_st);
 
 	spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
-	if (!dsi->vsync_timer_active) {
+	if (!dsi->vsync_timer_active || hrtimer_is_queued(timer)) {
 		spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
 		return HRTIMER_NORESTART;
 	}
@@ -3400,11 +4609,27 @@ static enum hrtimer_restart mtk_dsi_vsync_hrtimer_fn(struct hrtimer *timer)
 	if (!dsi->trig_loop_active &&
 	    (!mtk_crtc || !mtk_crtc->enabled || !mtk_crtc->vblank_en)) {
 		dsi->vsync_timer_active = false;
+		dsi->p26_idle_wake_deferred = false;
+		WRITE_ONCE(dsi->next_vsync_target, 0);
+		spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+		return HRTIMER_NORESTART;
+	}
+
+	if (!mtk_dsi_p26_vsync_ready(dsi)) {
+		dsi->vsync_timer_active = false;
+		dsi->p26_idle_wake_deferred = false;
+		WRITE_ONCE(dsi->next_vsync_target, 0);
 		spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
 		return HRTIMER_NORESTART;
 	}
 
 	now = ktime_get();
+	sched_exp = hrtimer_get_expires(timer);
+	if (is_p26 && sched_exp > 0 && ktime_compare(now, sched_exp) >= 0 &&
+	    ktime_to_ns(ktime_sub(now, sched_exp)) <= 2500000LL)
+		tick_ts = sched_exp;
+	else
+		tick_ts = now;
 
 	if (dsi->te_probe_active && ktime_after(now, dsi->te_probe_deadline)) {
 		if (!dsi->te_probe_done) {
@@ -3421,6 +4646,8 @@ static enum hrtimer_restart mtk_dsi_vsync_hrtimer_fn(struct hrtimer *timer)
 	}
 
 	dsi->vsync_tick_cnt++;
+	if (dsi->trig_loop_active)
+		dsi->p26_porch_tick_age++;
 	if (dsi->p26_sync_mode == P26_SYNC_TE_GAP_PLL &&
 	    dsi->trig_loop_active && dsi->dsi_reg_accessible &&
 	    !READ_ONCE(dsi->p26_recovering) &&
@@ -3439,26 +4666,155 @@ static enum hrtimer_restart mtk_dsi_vsync_hrtimer_fn(struct hrtimer *timer)
 	if (dsi->p26_sync_mode == P26_SYNC_HW_60HZ && dsi->trig_loop_active) {
 		emit_tick = false;
 		set_gce_te = false;
+	} else if (!dsi->trig_loop_active && is_p26) {
+		set_gce_te = false;
+		if (!vblank_has_waiter) {
+			/*
+			 * During ULPS idle with zero DRM vblank waiters, do
+			 * not emit unused ticks or advance last_vsync_emit_time
+			 * / last_sf_sample_time, and ensure any raced 5000 ms
+			 * drm_vblank_put disable_timer expires promptly.
+			 */
+			emit_tick = false;
+			if (mtk_dsi_p26_can_defer_ulps_wake(dsi, mtk_crtc))
+				expire_vblank_timer = true;
+		} else {
+			if (mtk_crtc && mtk_crtc->enabled)
+				kick_vblank_wq = true;
+			if (!dsi->p26_idle_wake_deferred &&
+			    mtk_dsi_p26_can_defer_ulps_wake(dsi, mtk_crtc) &&
+			    (dsi->dcs45_cal_t == 0 ||
+			     ktime_to_ns(ktime_sub(now, dsi->dcs45_cal_t)) >
+			     200000000LL)) {
+				dsi->p26_idle_wake_deferred = true;
+				defer_idle_wake = true;
+				emit_tick = false;
+			} else {
+				emit_tick = true;
+				dsi->last_vsync_emit_time = tick_ts;
+				dsi->last_sf_sample_time = tick_ts;
+			}
+		}
 	} else {
+		mtk_dsi_p26_clear_idle_wake_defer_locked(dsi);
 		emit_tick = true;
-		set_gce_te = dsi->trig_loop_active &&
-			     dsi->dsi_reg_accessible &&
-			     !READ_ONCE(dsi->p26_recovering);
+		dsi->last_vsync_emit_time = tick_ts;
+		if (sf_has_consumer)
+			dsi->last_sf_sample_time = tick_ts;
+		if (dsi->trig_loop_active && dsi->dsi_reg_accessible &&
+		    !READ_ONCE(dsi->p26_recovering) &&
+		    !READ_ONCE(dsi->p26_shutdown_rails_off)) {
+			if (dsi->p26_lprx_active) {
+				dsi->p26_lprx_deferred_te = true;
+				set_gce_te = false;
+			} else {
+				if (is_p26)
+					mtk_dsi_p26_consume_gce_dirty_locked(
+						dsi, &gce_st, now);
+				set_gce_te = true;
+			}
+		}
 	}
 
-	next_exp = mtk_dsi_calc_next_vsync_locked(dsi, now, 2000000LL);
+	if (defer_idle_wake)
+		next_exp = ktime_add_ns(now, P26_IDLE_VBLANK_WAKE_GUARD_NS);
+	else
+		next_exp = mtk_dsi_calc_next_vsync_locked(dsi, now, 1000000LL);
 	hrtimer_set_expires(timer, next_exp);
-	dsi->next_vsync_target = next_exp;
+	WRITE_ONCE(dsi->next_vsync_target, next_exp);
+
+	/*
+	 * Closed-loop inter-frame porch sampling for R63419 DCS 0x45:
+	 * sample every ~50 ms (3 frames) while promoting 406 -> 494 MHz or
+	 * before dcs45_locked_period_ns is calibrated, every ~134 ms (8 frames)
+	 * during fast convergence, then every ~500 ms (30 frames) in steady
+	 * state.
+	 */
+	if (is_p26 &&
+	    dsi->trig_loop_active && dsi->output_en &&
+	    dsi->dsi_reg_accessible && !dsi->doze_enabled &&
+	    !READ_ONCE(dsi->p26_recovering) &&
+	    !READ_ONCE(dsi->p26_shutdown_rails_off) &&
+	    !dsi->p26_ddic_dead && !dsi->te_probe_active &&
+	    (dsi->p26_sync_mode == P26_SYNC_SCANLINE_PLL ||
+	     dsi->p26_sync_mode == P26_SYNC_SLOPE_MATCH_406)) {
+		unsigned int cadence =
+			(dsi->p26_sync_mode == P26_SYNC_SLOPE_MATCH_406 ||
+			 !dsi->dcs45_valid ||
+			 !dsi->dcs45_locked_period_ns) ? 3U :
+			(dsi->p26_fast_resync_rem > 0 ? 8U : 30U);
+		bool due = dsi->p26_resync_retry_soon ||
+			   (dsi->p26_porch_tick_age >= cadence);
+
+		if (due && !dsi->p26_porch_timer_active &&
+		    !dsi->p26_lprx_active) {
+			bool slope_clk = mtk_dsi_p26_at_slope_match_clk(dsi);
+			s64 lead_ns = slope_clk ? P26_PORCH_406_LEAD_NS :
+						  P26_PORCH_LEAD_NS;
+			s64 wake_since_te_ns = slope_clk ?
+					       P26_PORCH_406_WAKE_SINCE_TE_NS :
+					       P26_PORCH_MIN_SINCE_TE_NS;
+			s64 min_win_ns = slope_clk ?
+					 (P26_PORCH_406_MIN_UNTIL_TE_NS +
+					  350000LL) :
+					 (P26_PORCH_MIN_UNTIL_TE_NS +
+					  400000LL);
+			ktime_t porch_t;
+
+			if (slope_clk && dsi->last_gce_te_time != 0) {
+				ktime_t min_next_t = ktime_add_ns(
+					dsi->last_gce_te_time, 16450000ULL);
+
+				if (ktime_before(next_exp, min_next_t)) {
+					next_exp = min_next_t;
+					hrtimer_set_expires(timer, next_exp);
+					WRITE_ONCE(dsi->next_vsync_target,
+						   next_exp);
+				}
+			}
+
+			porch_t = ktime_sub_ns(next_exp, (u64)lead_ns);
+			if (dsi->last_gce_te_time != 0) {
+				ktime_t min_porch_t = ktime_add_ns(
+					dsi->last_gce_te_time,
+					(u64)wake_since_te_ns);
+
+				if (ktime_before(porch_t, min_porch_t))
+					porch_t = min_porch_t;
+			}
+
+			if (ktime_to_ns(ktime_sub(porch_t, now)) >= 4000000LL &&
+			    ktime_to_ns(ktime_sub(next_exp, porch_t)) >=
+			    min_win_ns) {
+				dsi->p26_resync_retry_soon = false;
+				WRITE_ONCE(dsi->p26_porch_timer_active, true);
+				hrtimer_start(&dsi->p26_porch_hrtimer, porch_t,
+					      HRTIMER_MODE_ABS_HARD);
+			} else {
+				dsi->p26_resync_retry_soon = true;
+			}
+		}
+	}
 	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
 
-	if (log_diag)
-		mtk_dsi_log_te_diag(&snap);
+	if (emit_tick)
+		mtk_dsi_emit_vsync_tick(dsi, tick_ts, set_gce_te);
+	if (expire_vblank_timer && vblank_disable_timer) {
+		if (del_timer(vblank_disable_timer) &&
+		    vblank_disable_timer->function)
+			vblank_disable_timer->function(vblank_disable_timer);
+	}
+	if (kick_vblank_wq && mtk_crtc) {
+		atomic_set(&mtk_crtc->vblank_enable_task_active, 1);
+		wake_up_interruptible(&mtk_crtc->vblank_enable_wq);
+	}
 	if (sched_pll)
 		schedule_work(&dsi->p26_pll_work);
-	if (emit_tick)
-		mtk_dsi_emit_vsync_tick(dsi, now, set_gce_te);
+	if (log_diag)
+		mtk_dsi_log_te_diag(&snap);
 
-	return HRTIMER_RESTART;
+	return READ_ONCE(dsi->vsync_timer_active) ?
+	       HRTIMER_RESTART : HRTIMER_NORESTART;
 }
 
 static inline bool mtk_dsi_clks_dropped(struct mtk_dsi *dsi)
@@ -3530,6 +4886,9 @@ void mtk_dsi_cmd_vsync_start(struct drm_crtc *crtc)
 	unsigned int vrefresh = 60;
 	s64 ideal_ns;
 	ktime_t now, target;
+	bool log_snap = false;
+	bool sched_pll = false;
+	struct p26_te_diag_snapshot snap = { 0 };
 
 	if (!crtc || drm_crtc_index(crtc) != 0)
 		return;
@@ -3560,29 +4919,39 @@ void mtk_dsi_cmd_vsync_start(struct drm_crtc *crtc)
 		spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
 		return;
 	}
-	if (!dsi->te_vblank_locked ||
-	    dsi->vsync_period_ns < 15000000LL ||
-	    dsi->vsync_period_ns > 18500000LL)
-		dsi->vsync_period_ns = ideal_ns;
+	{
+		s64 min_p_ns = mtk_dsi_is_p26_cmd_panel(dsi) ?
+			       15000000LL : 4000000LL;
+		s64 max_p_ns = mtk_dsi_is_p26_cmd_panel(dsi) ?
+			       18500000LL : 50000000LL;
+
+		if (!dsi->te_vblank_locked ||
+		    dsi->vsync_period_ns < min_p_ns ||
+		    dsi->vsync_period_ns > max_p_ns)
+			dsi->vsync_period_ns = ideal_ns;
+	}
 
 	now = ktime_get();
 	dsi->trig_loop_active = true;
+	mtk_dsi_p26_clear_idle_wake_defer_locked(dsi);
 
-	if (!dsi->te_probe_done && dsi->dsi_reg_accessible) {
-		dsi->p26_sync_mode = P26_SYNC_PROBING;
-		dsi->te_probe_active = true;
-		dsi->te_probe_edges = 0;
-		dsi->te_probe_max_edges = 4200;
-		dsi->te_probe_start = now;
-		dsi->te_probe_deadline = ktime_add_ns(now, 85000000LL);
-		dsi->te_first_edge = 0;
-		dsi->te_last_edge = 0;
-		dsi->te_min_delta_ns = LLONG_MAX;
-		dsi->te_max_delta_ns = 0;
-		dsi->te_cand_cnt = 0;
-		writel(~TE_RDY_INT_FLAG, dsi->regs + DSI_INTSTA);
-		writel(readl(dsi->regs + DSI_INTEN) | TE_RDY_INT_FLAG,
-		       dsi->regs + DSI_INTEN);
+	/*
+	 * Do not arm the 85 ms GPIO 83 TE probe or emit unlocked 16.67 ms
+	 * VSync ticks before mtk_output_dsi_enable() has finished
+	 * lcm_prepare(), DCS 0x45 sync, and EXT_TE_EN; reuse cached boot TE
+	 * topology across subsequent wakeups so boot te_probe_edges is
+	 * preserved without 41.25 kHz IRQ storms.
+	 */
+	if (!dsi->te_probe_done && dsi->dsi_reg_accessible &&
+	    (!mtk_dsi_is_p26_cmd_panel(dsi) ||
+	     (READ_ONCE(dsi->output_en) &&
+	      (readl(dsi->regs + DSI_TXRX_CTRL) & EXT_TE_EN)))) {
+		if (mtk_dsi_is_p26_cmd_panel(dsi) &&
+		    mtk_dsi_p26_apply_cached_te_mode_locked(
+			    dsi, &snap, &sched_pll))
+			log_snap = true;
+		else
+			mtk_dsi_rearm_te_probe_locked(dsi, true);
 	} else if (dsi->p26_sync_mode == P26_SYNC_HW_60HZ &&
 		   dsi->dsi_reg_accessible) {
 		writel(~TE_RDY_INT_FLAG, dsi->regs + DSI_INTSTA);
@@ -3590,11 +4959,23 @@ void mtk_dsi_cmd_vsync_start(struct drm_crtc *crtc)
 		       dsi->regs + DSI_INTEN);
 	}
 
-	target = mtk_dsi_calc_next_vsync_locked(dsi, now, 250000LL);
-	dsi->vsync_timer_active = true;
-	dsi->next_vsync_target = target;
-	hrtimer_start(&dsi->vsync_hrtimer, target, HRTIMER_MODE_ABS_HARD);
+	if (mtk_dsi_is_p26_cmd_panel(dsi) &&
+	    mtk_dsi_p26_need_pll_switch(dsi))
+		sched_pll = true;
+
+	if (mtk_dsi_p26_vsync_ready(dsi)) {
+		target = mtk_dsi_calc_next_vsync_locked(dsi, now, 250000LL);
+		dsi->vsync_timer_active = true;
+		WRITE_ONCE(dsi->next_vsync_target, target);
+		hrtimer_start(&dsi->vsync_hrtimer, target,
+			      HRTIMER_MODE_ABS_HARD);
+	}
 	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+
+	if (log_snap)
+		mtk_dsi_log_te_diag(&snap);
+	if (sched_pll)
+		schedule_work(&dsi->p26_pll_work);
 }
 
 void mtk_dsi_cmd_vsync_on_vblank_enable(struct drm_crtc *crtc)
@@ -3628,13 +5009,63 @@ void mtk_dsi_cmd_vsync_on_vblank_enable(struct drm_crtc *crtc)
 		spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
 		return;
 	}
-	if (!dsi->vsync_timer_active) {
+	if (!dsi->vsync_timer_active && mtk_dsi_p26_vsync_ready(dsi)) {
 		now = ktime_get();
-		target = mtk_dsi_calc_next_vsync_locked(dsi, now, 200000LL);
+		if (mtk_dsi_p26_can_defer_ulps_wake(dsi, mtk_crtc)) {
+			/*
+			 * Defer pre-ULPS-exit VSync ticks behind a 25 ms
+			 * fallback guard so vblank_enable_task ->
+			 * mtk_dsi_leave_idle() (~3 ms) can calibrate live
+			 * DCS 0x45 phase first without delivering a stale
+			 * Sample #0 to SurfaceFlinger, while guaranteeing
+			 * HWC waitNextVsync never stalls if wake is blocked.
+			 */
+			dsi->p26_idle_wake_deferred = true;
+			target = ktime_add_ns(now,
+					      P26_IDLE_VBLANK_WAKE_GUARD_NS);
+		} else {
+			target = mtk_dsi_calc_next_vsync_locked(
+				dsi, now, 200000LL);
+		}
 		dsi->vsync_timer_active = true;
-		dsi->next_vsync_target = target;
+		WRITE_ONCE(dsi->next_vsync_target, target);
 		hrtimer_start(&dsi->vsync_hrtimer, target,
 			      HRTIMER_MODE_ABS_HARD);
+	}
+	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+}
+
+void mtk_dsi_cmd_vsync_on_vblank_disable(struct drm_crtc *crtc)
+{
+	struct mtk_drm_crtc *mtk_crtc;
+	struct mtk_ddp_comp *output_comp;
+	struct mtk_dsi *dsi;
+	unsigned long flags;
+
+	if (!crtc || drm_crtc_index(crtc) != 0)
+		return;
+
+	mtk_crtc = to_mtk_crtc(crtc);
+	output_comp = mtk_ddp_comp_request_output(mtk_crtc);
+	if (!output_comp && crtc->dev && crtc->dev->dev_private) {
+		struct mtk_drm_private *priv = crtc->dev->dev_private;
+
+		output_comp = priv->ddp_comp[DDP_COMPONENT_DSI0];
+	}
+	if (!output_comp || output_comp->id != DDP_COMPONENT_DSI0 ||
+	    !mtk_dsi_is_cmd_mode(output_comp))
+		return;
+
+	dsi = container_of(output_comp, struct mtk_dsi, ddp_comp);
+	if (!mtk_dsi_is_p26_cmd_panel(dsi))
+		return;
+
+	spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+	if (!dsi->trig_loop_active) {
+		dsi->vsync_timer_active = false;
+		dsi->p26_idle_wake_deferred = false;
+		WRITE_ONCE(dsi->next_vsync_target, 0);
+		hrtimer_try_to_cancel(&dsi->vsync_hrtimer);
 	}
 	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
 }
@@ -3667,8 +5098,15 @@ void mtk_dsi_cmd_vsync_trig_stop(struct drm_crtc *crtc)
 	spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
 	dsi->trig_loop_active = false;
 	dsi->te_probe_active = false;
-	if (!keep_timer)
+	mtk_dsi_p26_clear_idle_wake_defer_locked(dsi);
+	WRITE_ONCE(dsi->p26_porch_timer_active, false);
+	dsi->p26_lprx_deferred_te = false;
+	WRITE_ONCE(dsi->last_gce_te_time, 0);
+	mtk_dsi_p26_sync_dirty_seq_locked(dsi, mtk_crtc);
+	if (!keep_timer) {
 		dsi->vsync_timer_active = false;
+		WRITE_ONCE(dsi->next_vsync_target, 0);
+	}
 	if (dsi->dsi_reg_accessible)
 		writel(readl(dsi->regs + DSI_INTEN) & ~TE_RDY_INT_FLAG,
 		       dsi->regs + DSI_INTEN);
@@ -3676,6 +5114,8 @@ void mtk_dsi_cmd_vsync_trig_stop(struct drm_crtc *crtc)
 
 	if (!keep_timer)
 		hrtimer_cancel(&dsi->vsync_hrtimer);
+	hrtimer_cancel(&dsi->p26_porch_hrtimer);
+	cancel_delayed_work(&dsi->p26_resync_work);
 }
 
 void mtk_dsi_cmd_vsync_stop(struct drm_crtc *crtc)
@@ -3704,12 +5144,25 @@ void mtk_dsi_cmd_vsync_stop(struct drm_crtc *crtc)
 	dsi->trig_loop_active = false;
 	dsi->vsync_timer_active = false;
 	dsi->te_probe_active = false;
+	WRITE_ONCE(dsi->p26_porch_timer_active, false);
+	dsi->p26_lprx_deferred_te = false;
+	dsi->p26_resync_retry_soon = false;
+	dsi->p26_outlier_pending = false;
+	dsi->p26_outlier_anchor = 0;
+	dsi->p26_idle_wake_deferred = false;
+	WRITE_ONCE(dsi->next_vsync_target, 0);
+	dsi->last_vsync_emit_time = 0;
+	dsi->last_sf_sample_time = 0;
+	WRITE_ONCE(dsi->last_gce_te_time, 0);
+	mtk_dsi_p26_sync_dirty_seq_locked(dsi, mtk_crtc);
 	if (dsi->dsi_reg_accessible)
 		writel(readl(dsi->regs + DSI_INTEN) & ~TE_RDY_INT_FLAG,
 		       dsi->regs + DSI_INTEN);
 	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
 
 	hrtimer_cancel(&dsi->vsync_hrtimer);
+	hrtimer_cancel(&dsi->p26_porch_hrtimer);
+	cancel_delayed_work(&dsi->p26_resync_work);
 }
 
 irqreturn_t mtk_dsi_irq_status(int irq, void *dev_id)
@@ -3739,6 +5192,11 @@ irqreturn_t mtk_dsi_irq_status(int irq, void *dev_id)
 	if (mtk_drm_top_clk_isr_get("dsi_irq") == false) {
 		DDPIRQ("%s, top clk off\n", __func__);
 		return IRQ_NONE;
+	}
+
+	if (READ_ONCE(dsi->p26_lprx_active)) {
+		ret = IRQ_HANDLED;
+		goto out;
 	}
 
 	IF_DEBUG_IRQ_TS(find_work,
@@ -5095,33 +6553,16 @@ static void check_panel_connection(struct drm_crtc *crtc, struct mtk_dsi *dsi)
 	}
 }
 
-static void mtk_dsi_rearm_te_probe_locked(struct mtk_dsi *dsi)
-{
-	ktime_t now = ktime_get();
-
-	dsi->p26_sync_mode = P26_SYNC_PROBING;
-	dsi->te_probe_active = true;
-	dsi->te_probe_edges = 0;
-	dsi->te_probe_max_edges = 4200;
-	dsi->te_probe_start = now;
-	dsi->te_probe_deadline = ktime_add_ns(now, 85000000LL);
-	dsi->te_first_edge = 0;
-	dsi->te_last_edge = 0;
-	dsi->te_min_delta_ns = LLONG_MAX;
-	dsi->te_max_delta_ns = 0;
-	dsi->te_cand_cnt = 0;
-	if (dsi->dsi_reg_accessible)
-		writel(~TE_RDY_INT_FLAG, dsi->regs + DSI_INTSTA);
-}
-
 static int mtk_dsi_p26_cold_recover(struct mtk_dsi *dsi, const char *reason)
 {
 	struct mtk_drm_crtc *mtk_crtc = dsi && dsi->encoder.crtc ?
-		to_mtk_crtc(dsi->encoder.crtc) : NULL;
+		to_mtk_crtc(dsi->encoder.crtc) :
+		(dsi ? dsi->ddp_comp.mtk_crtc : NULL);
 	unsigned long flags;
 	struct p26_te_diag_snapshot snap = { 0 };
 	bool log_snap = false;
 	bool need_pll_work = false;
+	bool had_unconsumed_dirty = false;
 	bool was_unpowered;
 	int saved_clk_cnt;
 	int ret;
@@ -5134,6 +6575,7 @@ static int mtk_dsi_p26_cold_recover(struct mtk_dsi *dsi, const char *reason)
 		return -ESHUTDOWN;
 
 	was_unpowered = READ_ONCE(dsi->p26_rails_unpowered);
+	had_unconsumed_dirty = mtk_dsi_p26_has_unconsumed_dirty(dsi, mtk_crtc);
 
 	pr_warn("[P26-TE-DIAG] Triggering cold panel recovery (reason=%s cnt=%u)\n",
 		reason, dsi->p26_cold_recover_cnt + 1U);
@@ -5172,9 +6614,13 @@ static int mtk_dsi_p26_cold_recover(struct mtk_dsi *dsi, const char *reason)
 	spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
 	WRITE_ONCE(dsi->p26_recovering, true);
 	dsi->te_probe_active = false;
+	WRITE_ONCE(dsi->p26_porch_timer_active, false);
+	dsi->p26_lprx_deferred_te = false;
 	if (dsi->dsi_reg_accessible)
 		writel(0, dsi->regs + DSI_INTEN);
 	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+	hrtimer_cancel(&dsi->p26_porch_hrtimer);
+	cancel_delayed_work(&dsi->p26_resync_work);
 
 	saved_clk_cnt = dsi->clk_refcnt;
 	if (was_unpowered) {
@@ -5266,13 +6712,22 @@ static int mtk_dsi_p26_cold_recover(struct mtk_dsi *dsi, const char *reason)
 	/* Keep DSI IRQs masked while re-initializing DDIC */
 	spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
 	dsi->te_probe_active = false;
+	WRITE_ONCE(dsi->p26_porch_timer_active, false);
+	dsi->p26_lprx_deferred_te = false;
+	dsi->p26_resync_retry_soon = false;
+	dsi->p26_outlier_pending = false;
+	dsi->p26_outlier_anchor = 0;
+	mtk_dsi_p26_clear_idle_wake_defer_locked(dsi);
+	dsi->dcs45_vtot_cand = 0;
 	writel(0, dsi->regs + DSI_INTEN);
 	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+	hrtimer_cancel(&dsi->p26_porch_hrtimer);
+	cancel_delayed_work(&dsi->p26_resync_work);
 
 	if (ret == -EBUSY) {
 		spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
 		if (!dsi->te_probe_done && dsi->trig_loop_active)
-			mtk_dsi_rearm_te_probe_locked(dsi);
+			mtk_dsi_rearm_te_probe_locked(dsi, false);
 		WRITE_ONCE(dsi->p26_recovering, false);
 		spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
 		mtk_dsi_set_interrupt_enable(dsi);
@@ -5294,11 +6749,29 @@ static int mtk_dsi_p26_cold_recover(struct mtk_dsi *dsi, const char *reason)
 	spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
 	dsi->p26_cold_recover_cnt++;
 	dsi->dcs45_valid = false;
+	dsi->dcs45_vtotal = 0;
+	dsi->dcs45_vtot_cand = 0;
 	dsi->dcs45_locked_period_ns = 0;
+	dsi->p26_period_reject_cnt = 0U;
 	dsi->dcs45_cal_t = 0;
 	dsi->dcs45_vblank_anchor = 0;
+	dsi->dcs45_last_meas_anchor = 0;
+	dsi->p26_resync_retry_soon = false;
+	dsi->p26_outlier_pending = false;
+	dsi->p26_outlier_anchor = 0;
+	dsi->p26_idle_wake_deferred = false;
+	dsi->p26_porch_tick_age = 0U;
 	dsi->te_vblank_locked = false;
 	dsi->te_vblank_anchor = 0;
+	WRITE_ONCE(dsi->next_vsync_target, 0);
+	dsi->last_vsync_emit_time = 0;
+	dsi->last_sf_sample_time = 0;
+	WRITE_ONCE(dsi->last_gce_te_time, 0);
+	if (ret == 0 && mtk_crtc && had_unconsumed_dirty)
+		dsi->p26_consumed_dirty_seq =
+			(u32)atomic_read(&mtk_crtc->p26_dirty_seq) - 1U;
+	else
+		mtk_dsi_p26_sync_dirty_seq_locked(dsi, mtk_crtc);
 	dsi->te_probe_done = false;
 	dsi->p26_sync_mode = P26_SYNC_PROBING;
 	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
@@ -5316,6 +6789,9 @@ static int mtk_dsi_p26_cold_recover(struct mtk_dsi *dsi, const char *reason)
 	 *    calibration and establish a fresh V-Blank phase lock.
 	 */
 	if (!mtk_dsi_p26_lp_dcs_sync(dsi, false, true)) {
+		spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+		mtk_dsi_p26_sync_dirty_seq_locked(dsi, mtk_crtc);
+		spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
 		drm_panel_unprepare(dsi->panel);
 		mtk_dsi_set_interrupt_enable(dsi);
 		WRITE_ONCE(dsi->p26_recovering, false);
@@ -5332,6 +6808,7 @@ static int mtk_dsi_p26_cold_recover(struct mtk_dsi *dsi, const char *reason)
 		dsi->vsync_period_ns = dsi->dcs45_period_ns;
 		dsi->te_vblank_anchor = dsi->dcs45_vblank_anchor;
 		dsi->p26_target_pll_clk = P26_PLL_CLK_PHASE_LOCKED;
+		dsi->p26_fast_resync_rem = 5U;
 		mtk_dsi_fill_te_diag_snapshot_locked(dsi, &snap);
 		log_snap = true;
 	} else if (dsi->trig_loop_active) {
@@ -5340,12 +6817,10 @@ static int mtk_dsi_p26_cold_recover(struct mtk_dsi *dsi, const char *reason)
 		 * re-arm TE probe with a fresh deadline (te_vblank_locked is
 		 * cleared, so no stale pre-power-cycle anchor is kept).
 		 */
-		mtk_dsi_rearm_te_probe_locked(dsi);
+		mtk_dsi_rearm_te_probe_locked(dsi, false);
 	}
 	WRITE_ONCE(dsi->p26_recovering, false);
-	if (dsi->output_en && dsi->ext->params &&
-	    dsi->p26_target_pll_clk &&
-	    dsi->ext->params->pll_clk != dsi->p26_target_pll_clk)
+	if (dsi->output_en && mtk_dsi_p26_need_pll_switch(dsi))
 		need_pll_work = true;
 	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
 
@@ -5396,36 +6871,59 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi,
 	DDPINFO("%s +\n", __func__);
 
 	if (dsi->output_en) {
+		bool did_doze_switch = false;
+		bool ran_boot_handover = false;
+
 		if (mtk_dsi_doze_status_change(dsi)) {
+			did_doze_switch = true;
 			mtk_dsi_pre_cmd(dsi, crtc);
 			mtk_output_en_doze_switch(dsi);
+			if (mtk_dsi_is_p26_cmd_panel(dsi) &&
+			    dsi->p26_coldboot_dcs_done &&
+			    !dsi->doze_enabled && !dsi->p26_ddic_dead &&
+			    system_state == SYSTEM_RUNNING &&
+			    !READ_ONCE(dsi->p26_shutdown_rails_off) &&
+			    READ_ONCE(dsi->dsi_reg_accessible) &&
+			    dsi->clk_refcnt > 0)
+				mtk_dsi_p26_lp_dcs_sync(dsi, false, false);
 			mtk_dsi_post_cmd(dsi, crtc);
-		} else if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL &&
-			   !dsi->is_slave && !dsi->slave_dsi &&
-			   dsi->ddp_comp.id == DDP_COMPONENT_DSI0 &&
-			   mtk_dsi_is_cmd_mode(&dsi->ddp_comp) &&
-			   mtk_crtc && mtk_crtc->enabled &&
-			   !new_doze_state && !dsi->doze_enabled &&
-			   !dsi->p26_coldboot_dcs_done &&
-			   system_state == SYSTEM_RUNNING &&
-			   !READ_ONCE(dsi->p26_shutdown_rails_off) &&
-			   READ_ONCE(dsi->dsi_reg_accessible) &&
-			   dsi->clk_refcnt > 0 &&
-			   dsi->ext && dsi->ext->funcs &&
-			   dsi->ext->funcs->cold_recover) {
+		}
+		if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL &&
+		    !dsi->is_slave && !dsi->slave_dsi &&
+		    dsi->ddp_comp.id == DDP_COMPONENT_DSI0 &&
+		    mtk_dsi_is_cmd_mode(&dsi->ddp_comp) &&
+		    mtk_crtc && mtk_crtc->enabled &&
+		    !new_doze_state && !dsi->doze_enabled &&
+		    !dsi->p26_coldboot_dcs_done &&
+		    system_state == SYSTEM_RUNNING &&
+		    !READ_ONCE(dsi->p26_shutdown_rails_off) &&
+		    READ_ONCE(dsi->dsi_reg_accessible) &&
+		    dsi->clk_refcnt > 0 &&
+		    dsi->ext && dsi->ext->funcs &&
+		    dsi->ext->funcs->cold_recover) {
 			bool stopped_trig = false;
 			bool stopped_cfg = false;
 			bool recovered = false;
+			bool had_unconsumed_dirty =
+				mtk_dsi_p26_has_unconsumed_dirty(dsi, mtk_crtc);
+			bool restore_stream_block =
+				did_doze_switch && crtc && crtc->state &&
+				!drm_atomic_crtc_needs_modeset(crtc->state) &&
+				!(ext && ext->funcs &&
+				  ext->funcs->doze_get_mode_flags);
 			int rec_ret = 0;
 
+			ran_boot_handover = true;
 			/*
-			 * Initial LK->Linux boot handover: stop CLIENT_TRIG_LOOP
-			 * and cancel any in-flight/stalled pre-modeset
-			 * CLIENT_CFG jobs (matching mtk_drm_esd_recover()),
-			 * clear EVENT_STREAM_BLOCK on the empty CLIENT_CFG
-			 * channel, then verify R63419 DDIC liveness before
-			 * Frame 1 so static users like Recovery minui self-heal
-			 * without waiting for mtk_dsi_leave_idle().
+			 * Initial LK->Linux boot handover (including direct-to-
+			 * Doze boot followed by DOZE -> ON): stop
+			 * CLIENT_TRIG_LOOP and cancel any in-flight/stalled
+			 * pre-modeset CLIENT_CFG jobs (matching
+			 * mtk_drm_esd_recover()), clear EVENT_STREAM_BLOCK on
+			 * the empty CLIENT_CFG channel, then verify R63419 DDIC
+			 * liveness before Frame 1 so static users like Recovery
+			 * minui self-heal without waiting for
+			 * mtk_dsi_leave_idle().
 			 */
 			if (mtk_crtc_with_trigger_loop(crtc) &&
 			    !IS_ERR_OR_NULL(mtk_crtc->trig_loop_cmdq_handle)) {
@@ -5506,6 +7004,9 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi,
 				}
 			} else {
 				dsi->p26_ddic_dead = false;
+				if (!is_bdg_supported())
+					mtk_dsi_mask(dsi, DSI_TXRX_CTRL,
+						     EXT_TE_EN, EXT_TE_EN);
 			}
 
 			if (!recovered && rec_ret != -ESHUTDOWN &&
@@ -5524,29 +7025,49 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi,
 			    READ_ONCE(dsi->dsi_reg_accessible) &&
 			    READ_ONCE(dsi->output_en) &&
 			    !READ_ONCE(dsi->p26_shutdown_rails_off)) {
+				if (had_unconsumed_dirty)
+					mtk_dsi_p26_restore_unconsumed_dirty(
+						dsi, mtk_crtc);
 				mtk_crtc_start_trig_loop(crtc);
+				if (restore_stream_block)
+					mtk_crtc_hw_block_ready(crtc);
 			} else if ((stopped_trig || stopped_cfg) &&
 				   mtk_crtc->gce_obj.client[CLIENT_CFG]) {
 				struct cmdq_pkt *handle;
+				unsigned long flags;
 
+				spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+				mtk_dsi_p26_sync_dirty_seq_locked(dsi,
+								  mtk_crtc);
+				spin_unlock_irqrestore(&dsi->vsync_pll_lock,
+						       flags);
 				mtk_crtc_pkt_create(&handle,
 					&mtk_crtc->base,
 					mtk_crtc->gce_obj.client[CLIENT_CFG]);
 				if (!IS_ERR_OR_NULL(handle)) {
+					int *ev = mtk_crtc->gce_obj.event;
+
 					cmdq_pkt_clear_event(handle,
-						mtk_crtc->gce_obj.event[EVENT_STREAM_DIRTY]);
+						ev[EVENT_STREAM_DIRTY]);
 					cmdq_pkt_set_event(handle,
-						mtk_crtc->gce_obj.event[EVENT_STREAM_EOF]);
+						ev[EVENT_STREAM_EOF]);
 					cmdq_pkt_set_event(handle,
-						mtk_crtc->gce_obj.event[EVENT_ESD_EOF]);
+						ev[EVENT_ESD_EOF]);
 					cmdq_pkt_set_event(handle,
-						mtk_crtc->gce_obj.event[EVENT_CABC_EOF]);
+						ev[EVENT_CABC_EOF]);
+					if (restore_stream_block)
+						cmdq_pkt_set_event(handle,
+							ev[EVENT_STREAM_BLOCK]);
 					cmdq_pkt_flush(handle);
 					cmdq_pkt_destroy(handle);
 				}
 			}
-		} else
+		}
+		if (!did_doze_switch && !ran_boot_handover)
 			DDPINFO("dsi is initialized\n");
+		if (mtk_dsi_is_p26_cmd_panel(dsi) &&
+		    mtk_dsi_p26_need_pll_switch(dsi))
+			schedule_work(&dsi->p26_pll_work);
 		return;
 	}
 
@@ -5655,24 +7176,28 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi,
 	if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL &&
 	    !dsi->is_slave && !dsi->slave_dsi &&
 	    dsi->ddp_comp.id == DDP_COMPONENT_DSI0 &&
-	    mtk_dsi_is_cmd_mode(&dsi->ddp_comp) && !new_doze_state &&
+	    mtk_dsi_is_cmd_mode(&dsi->ddp_comp) &&
 	    system_state == SYSTEM_RUNNING &&
 	    !READ_ONCE(dsi->p26_shutdown_rails_off) &&
 	    dsi->ext && dsi->ext->funcs && dsi->ext->funcs->cold_recover) {
-		dsi->p26_coldboot_dcs_done = true;
-		if (!recovered_in_prepare &&
-		    !mtk_dsi_p26_lp_dcs_sync(dsi, false, true)) {
-			int rec_ret = mtk_dsi_p26_cold_recover(
-				dsi, "wake_dcs_dead");
+		if (!new_doze_state) {
+			dsi->p26_coldboot_dcs_done = true;
+			if (!recovered_in_prepare &&
+			    !mtk_dsi_p26_lp_dcs_sync(dsi, false, true)) {
+				int rec_ret = mtk_dsi_p26_cold_recover(
+					dsi, "wake_dcs_dead");
 
-			if (rec_ret == -EBUSY)
-				dsi->p26_coldboot_dcs_done = false;
-			if (rec_ret < 0 && rec_ret != -EOPNOTSUPP) {
-				if (dsi->clk_refcnt == 0 ||
-				    !READ_ONCE(dsi->dsi_reg_accessible))
-					goto err_dsi_power_off;
-				dsi->p26_ddic_dead = true;
+				if (rec_ret == -EBUSY)
+					dsi->p26_coldboot_dcs_done = false;
+				if (rec_ret < 0 && rec_ret != -EOPNOTSUPP) {
+					if (dsi->clk_refcnt == 0 ||
+					    !READ_ONCE(dsi->dsi_reg_accessible))
+						goto err_dsi_power_off;
+					dsi->p26_ddic_dead = true;
+				}
 			}
+		} else if (!recovered_in_prepare) {
+			mtk_dsi_p26_lp_dcs_sync(dsi, false, false);
 		}
 	}
 
@@ -5777,10 +7302,45 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi,
 			mtk_crtc_hw_block_ready(crtc);
 	}
 
-	if (!dsi->is_slave && dsi->ddp_comp.id == DDP_COMPONENT_DSI0 &&
-	    mtk_dsi_is_cmd_mode(&dsi->ddp_comp) && dsi->ext &&
-	    dsi->ext->params && READ_ONCE(dsi->p26_target_pll_clk) &&
-	    dsi->ext->params->pll_clk != READ_ONCE(dsi->p26_target_pll_clk))
+	if (mtk_dsi_is_p26_cmd_panel(dsi) &&
+	    !READ_ONCE(dsi->p26_shutdown_rails_off)) {
+		unsigned long flags;
+		bool wake_log_snap = false;
+		struct p26_te_diag_snapshot wake_snap = { 0 };
+
+		spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+		if (!dsi->p26_ddic_dead && !dsi->te_probe_done) {
+			if (mtk_dsi_p26_apply_cached_te_mode_locked(
+				    dsi, &wake_snap, NULL)) {
+				wake_log_snap = true;
+			} else if (!dsi->te_probe_active &&
+				   dsi->trig_loop_active &&
+				   dsi->dsi_reg_accessible &&
+				   (readl(dsi->regs + DSI_TXRX_CTRL) &
+				    EXT_TE_EN)) {
+				mtk_dsi_rearm_te_probe_locked(dsi, true);
+			}
+		}
+		if (dsi->vsync_timer_active || dsi->trig_loop_active ||
+		    (mtk_crtc && mtk_crtc->enabled && mtk_crtc->vblank_en)) {
+			ktime_t target;
+
+			mtk_dsi_p26_clear_idle_wake_defer_locked(dsi);
+			target = mtk_dsi_calc_next_vsync_locked(
+				dsi, ktime_get(), 250000LL);
+			dsi->vsync_timer_active = true;
+			WRITE_ONCE(dsi->next_vsync_target, target);
+			hrtimer_start(&dsi->vsync_hrtimer, target,
+				      HRTIMER_MODE_ABS_HARD);
+		}
+		spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+
+		if (wake_log_snap)
+			mtk_dsi_log_te_diag(&wake_snap);
+	}
+
+	if (mtk_dsi_is_p26_cmd_panel(dsi) &&
+	    mtk_dsi_p26_need_pll_switch(dsi))
 		schedule_work(&dsi->p26_pll_work);
 
 	DDPINFO("%s -\n", __func__);
@@ -5839,6 +7399,27 @@ err_dsi_power_off:
 		if (dsi->slave_dsi)
 			WRITE_ONCE(dsi->slave_dsi->p26_recovery_clk_dropped,
 				   true);
+		if (mtk_dsi_is_p26_cmd_panel(dsi) &&
+		    !READ_ONCE(dsi->p26_shutdown_rails_off)) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+			if (!dsi->vsync_timer_active &&
+			    (dsi->trig_loop_active ||
+			     (mtk_crtc && mtk_crtc->enabled &&
+			      mtk_crtc->vblank_en))) {
+				ktime_t target;
+
+				mtk_dsi_p26_clear_idle_wake_defer_locked(dsi);
+				target = mtk_dsi_calc_next_vsync_locked(
+					dsi, ktime_get(), 250000LL);
+				dsi->vsync_timer_active = true;
+				WRITE_ONCE(dsi->next_vsync_target, target);
+				hrtimer_start(&dsi->vsync_hrtimer, target,
+					      HRTIMER_MODE_ABS_HARD);
+			}
+			spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+		}
 	} else if (dsi->clk_refcnt > 0) {
 		if (READ_ONCE(dsi->dsi_reg_accessible))
 			mtk_dsi_stop(dsi);
@@ -5850,12 +7431,20 @@ static int mtk_dsi_stop_vdo_mode(struct mtk_dsi *dsi, void *handle);
 static int mtk_dsi_wait_cmd_frame_done(struct mtk_dsi *dsi,
 	int force_lcm_update)
 {
-	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(dsi->encoder.crtc);
+	struct drm_crtc *crtc = dsi ? dsi->encoder.crtc : NULL;
+	struct mtk_drm_crtc *mtk_crtc = crtc ? to_mtk_crtc(crtc) : NULL;
 	struct cmdq_pkt *handle;
 	bool new_doze_state = mtk_dsi_doze_state(dsi);
+	bool queued_dirty = false;
+	bool tracked = false;
+	int flush_ret;
+
+	if (!mtk_crtc || !mtk_crtc->gce_obj.client[CLIENT_CFG])
+		return 0;
 
 	/* Waiting CLIENT_DSI_CFG thread done */
-	if (drm_crtc_index(dsi->encoder.crtc) == 0) {
+	if (drm_crtc_index(crtc) == 0 &&
+	    mtk_crtc->gce_obj.client[CLIENT_DSI_CFG]) {
 		mtk_crtc_pkt_create(&handle, &mtk_crtc->base,
 				mtk_crtc->gce_obj.client[CLIENT_DSI_CFG]);
 		cmdq_pkt_flush(handle);
@@ -5895,9 +7484,13 @@ static int mtk_dsi_wait_cmd_frame_done(struct mtk_dsi *dsi,
 			mtk_crtc->gce_obj.event[EVENT_CMD_EOF]);
 		cmdq_pkt_clear_event(handle,
 			mtk_crtc->gce_obj.event[EVENT_STREAM_BLOCK]);
+		queued_dirty = true;
 	}
 
-	cmdq_pkt_flush(handle);
+	if (queued_dirty)
+		tracked = mtk_crtc_p26_track_dirty_begin(mtk_crtc);
+	flush_ret = cmdq_pkt_flush(handle);
+	mtk_crtc_p26_track_dirty_end(mtk_crtc, tracked, flush_ret >= 0);
 	cmdq_pkt_destroy(handle);
 	return 0;
 }
@@ -5905,16 +7498,26 @@ static int mtk_dsi_wait_cmd_frame_done(struct mtk_dsi *dsi,
 static void mtk_output_dsi_disable(struct mtk_dsi *dsi, struct cmdq_pkt *cmdq_handle,
 				   int force_lcm_update, bool need_wait)
 {
-	bool new_doze_state = mtk_dsi_doze_state(dsi);
-	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(dsi->encoder.crtc);
-	bool skip_panel_switch = mtk_dsi_skip_panel_switch(dsi);
+	struct drm_crtc *crtc;
+	struct mtk_drm_crtc *mtk_crtc;
+	bool new_doze_state;
+	bool skip_panel_switch;
 	bool dsi_hw_active;
 
-	DDPINFO("%s+ doze_enabled:%d\n", __func__, new_doze_state);
-	if (!dsi->output_en)
+	if (!dsi || !dsi->output_en)
 		return;
 
-	mtk_drm_crtc_wait_blank(mtk_crtc);
+	crtc = dsi->encoder.crtc;
+	mtk_crtc = crtc ? to_mtk_crtc(crtc) : dsi->ddp_comp.mtk_crtc;
+	if (!crtc && mtk_crtc)
+		crtc = &mtk_crtc->base;
+	new_doze_state = mtk_dsi_doze_state(dsi);
+	skip_panel_switch = mtk_dsi_skip_panel_switch(dsi);
+
+	DDPINFO("%s+ doze_enabled:%d\n", __func__, new_doze_state);
+
+	if (mtk_crtc)
+		mtk_drm_crtc_wait_blank(mtk_crtc);
 
 	/* 1. If not doze mode (or shutting down), turn off backlight */
 	if (dsi->panel && ((!new_doze_state && !skip_panel_switch) ||
@@ -5940,19 +7543,19 @@ static void mtk_output_dsi_disable(struct mtk_dsi *dsi, struct cmdq_pkt *cmdq_ha
 			cmdq_pkt_destroy(cmdq_handle);
 		}
 	} else {
-		if (need_wait == true && dsi_hw_active)
+		if (need_wait == true && dsi_hw_active && dsi->encoder.crtc)
 			mtk_dsi_wait_cmd_frame_done(dsi, force_lcm_update);
 	}
 
 	if (dsi->slave_dsi && dsi_hw_active)
 		mtk_dsi_dual_enable(dsi, false);
 
-	if (mtk_crtc_with_trigger_loop(dsi->encoder.crtc))
-		mtk_crtc_stop_trig_loop(dsi->encoder.crtc);
+	if (crtc && mtk_crtc_with_trigger_loop(crtc))
+		mtk_crtc_stop_trig_loop(crtc);
 
-	if (mtk_crtc_with_event_loop(dsi->encoder.crtc) &&
-			(mtk_dsi_is_cmd_mode(&dsi->ddp_comp)))
-		mtk_crtc_stop_event_loop(dsi->encoder.crtc);
+	if (crtc && mtk_crtc_with_event_loop(crtc) &&
+	    mtk_dsi_is_cmd_mode(&dsi->ddp_comp))
+		mtk_crtc_stop_event_loop(crtc);
 
 	/* 3. turn off panel or set to doze mode */
 	if (dsi->panel && dsi_hw_active) {
@@ -5998,17 +7601,42 @@ static void mtk_output_dsi_disable(struct mtk_dsi *dsi, struct cmdq_pkt *cmdq_ha
 	dsi->doze_enabled = new_doze_state;
 	{
 		unsigned long flags;
+		bool panel_reset_off =
+			(!new_doze_state && !skip_panel_switch) ||
+			force_lcm_update || system_state != SYSTEM_RUNNING;
 
 		spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
 		dsi->p26_sync_mode = P26_SYNC_PROBING;
 		dsi->trig_loop_active = false;
 		dsi->te_probe_done = false;
 		dsi->te_vblank_locked = false;
+		dsi->te_vblank_anchor = 0;
 		dsi->te_probe_active = false;
+		WRITE_ONCE(dsi->p26_porch_timer_active, false);
+		dsi->p26_lprx_deferred_te = false;
+		dsi->p26_resync_retry_soon = false;
+		dsi->p26_outlier_pending = false;
+		dsi->p26_outlier_anchor = 0;
+		dsi->p26_idle_wake_deferred = false;
+		dsi->p26_porch_tick_age = 0U;
 		dsi->dcs45_cal_t = 0;
-		dsi->next_vsync_target = 0;
+		dsi->dcs45_last_meas_anchor = 0;
+		dsi->p26_period_reject_cnt = 0U;
+		dsi->dcs45_valid = false;
+		dsi->dcs45_vblank_anchor = 0;
+		if (panel_reset_off) {
+			dsi->dcs45_vtotal = 0;
+			dsi->dcs45_vtot_cand = 0;
+		}
+		WRITE_ONCE(dsi->next_vsync_target, 0);
+		dsi->last_vsync_emit_time = 0;
+		dsi->last_sf_sample_time = 0;
+		WRITE_ONCE(dsi->last_gce_te_time, 0);
+		mtk_dsi_p26_sync_dirty_seq_locked(dsi, mtk_crtc);
 		spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
 	}
+	hrtimer_cancel(&dsi->p26_porch_hrtimer);
+	cancel_delayed_work(&dsi->p26_resync_work);
 
 	DDPINFO("%s-\n", __func__);
 }
@@ -7387,8 +9015,19 @@ static void mtk_dsi_enter_idle(struct mtk_dsi *dsi)
 
 	spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
 	dsi->te_probe_active = false;
+	WRITE_ONCE(dsi->p26_porch_timer_active, false);
+	dsi->p26_lprx_deferred_te = false;
+	dsi->p26_resync_retry_soon = false;
+	dsi->p26_outlier_pending = false;
+	dsi->p26_outlier_anchor = 0;
+	mtk_dsi_p26_clear_idle_wake_defer_locked(dsi);
+	WRITE_ONCE(dsi->last_gce_te_time, 0);
+	mtk_dsi_p26_sync_dirty_seq_locked(dsi, mtk_crtc);
+	dsi->dcs45_vtot_cand = 0;
 	writel(0, dsi->regs + DSI_INTEN);
 	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
+	hrtimer_cancel(&dsi->p26_porch_hrtimer);
+	cancel_delayed_work(&dsi->p26_resync_work);
 	if (dsi->ddp_comp.id == DDP_COMPONENT_DSI0 && mtk_crtc)
 		atomic_set(&mtk_crtc->flush_count, 0);
 
@@ -7485,7 +9124,7 @@ static void mtk_dsi_leave_idle(struct mtk_dsi *dsi)
 				spin_unlock_irqrestore(&dsi->vsync_pll_lock,
 						       flags);
 			}
-		} else if (READ_ONCE(dsi->dcs45_valid) &&
+		} else if (!dsi->p26_ddic_dead &&
 			   system_state == SYSTEM_RUNNING &&
 			   !READ_ONCE(dsi->p26_shutdown_rails_off)) {
 			mtk_dsi_p26_lp_dcs_sync(dsi, false, false);
@@ -7554,6 +9193,11 @@ void mtk_dsi_shutdown_panel_rails(struct mtk_ddp_comp *comp)
 	dsi->trig_loop_active = false;
 	dsi->vsync_timer_active = false;
 	dsi->te_probe_active = false;
+	WRITE_ONCE(dsi->p26_porch_timer_active, false);
+	dsi->p26_lprx_deferred_te = false;
+	dsi->p26_idle_wake_deferred = false;
+	WRITE_ONCE(dsi->next_vsync_target, 0);
+	WRITE_ONCE(dsi->last_gce_te_time, 0);
 	if (dsi->dsi_reg_accessible)
 		writel(readl(dsi->regs + DSI_INTEN) & ~TE_RDY_INT_FLAG,
 		       dsi->regs + DSI_INTEN);
@@ -7598,11 +9242,12 @@ void mtk_dsi_shutdown_panel_rails(struct mtk_ddp_comp *comp)
 	}
 
 	/*
-	 * Ensure any in-flight vsync_hrtimer callback has completed before
-	 * discharging panel rails (safe under mtk_crtc->lock: vsync_hrtimer_fn
-	 * only takes vsync_pll_lock, never mtk_crtc->lock).
+	 * Ensure any in-flight vsync_hrtimer (producer) and p26_porch_hrtimer
+	 * (consumer) callbacks have completed before discharging panel rails
+	 * (safe under mtk_crtc->lock: neither timer takes mtk_crtc->lock).
 	 */
 	hrtimer_cancel(&dsi->vsync_hrtimer);
+	hrtimer_cancel(&dsi->p26_porch_hrtimer);
 
 	dsi->ext->funcs->shutdown_rails(dsi->panel);
 
@@ -7610,9 +9255,10 @@ void mtk_dsi_shutdown_panel_rails(struct mtk_ddp_comp *comp)
 		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
 
 	/*
-	 * Drain any p26_pll_work queued right before TE IRQ was masked
-	 * (must run outside mtk_crtc->lock to avoid ABBA with pll_work_fn).
+	 * Drain any p26_pll_work / p26_resync_work queued right before
+	 * teardown (must run outside mtk_crtc->lock).
 	 */
+	cancel_delayed_work_sync(&dsi->p26_resync_work);
 	cancel_work_sync(&dsi->p26_pll_work);
 }
 
@@ -7621,7 +9267,7 @@ static void mtk_dsi_clk_change(struct mtk_dsi *dsi, int en)
 	struct mtk_panel_ext *ext = dsi->ext;
 	struct mtk_ddp_comp *comp = &dsi->ddp_comp;
 	struct mtk_drm_crtc *mtk_crtc = comp->mtk_crtc;
-	struct drm_crtc *crtc = &mtk_crtc->base;
+	struct drm_crtc *crtc = mtk_crtc ? &mtk_crtc->base : NULL;
 	bool mod_vfp, mod_vbp, mod_vsa;
 	bool mod_hfp, mod_hbp, mod_hsa;
 	unsigned int data_rate;
@@ -7630,6 +9276,11 @@ static void mtk_dsi_clk_change(struct mtk_dsi *dsi, int en)
 
 	if (!crtc) {
 		DDPPR_ERR("%s, crtc is NULL\n", __func__);
+		return;
+	}
+
+	if (mtk_dsi_is_p26_cmd_panel(dsi)) {
+		dsi->mipi_hopping_sta = false;
 		return;
 	}
 
@@ -12255,11 +13906,14 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 	init_waitqueue_head(&dsi->irq_wait_queue);
 	spin_lock_init(&dsi->vsync_pll_lock);
 	INIT_WORK(&dsi->p26_pll_work, mtk_dsi_p26_pll_work_fn);
+	INIT_DELAYED_WORK(&dsi->p26_resync_work, mtk_dsi_p26_resync_work_fn);
 	hrtimer_init(&dsi->vsync_hrtimer, CLOCK_MONOTONIC,
 		     HRTIMER_MODE_ABS_HARD);
 	dsi->vsync_hrtimer.function = mtk_dsi_vsync_hrtimer_fn;
+	hrtimer_init(&dsi->p26_porch_hrtimer, CLOCK_MONOTONIC,
+		     HRTIMER_MODE_ABS_HARD);
+	dsi->p26_porch_hrtimer.function = mtk_dsi_p26_porch_hrtimer_fn;
 	dsi->vsync_period_ns = 16666667LL;
-	dsi->p26_target_pll_clk = P26_PLL_CLK_PHASE_LOCKED;
 
 	pm_runtime_enable(dev);
 
@@ -12319,10 +13973,50 @@ error:
 static int mtk_dsi_remove(struct platform_device *pdev)
 {
 	struct mtk_dsi *dsi = platform_get_drvdata(pdev);
+	struct drm_crtc *crtc;
+	struct mtk_drm_crtc *mtk_crtc;
+	unsigned long flags;
+
+	if (!dsi)
+		return 0;
+
+	spin_lock_irqsave(&dsi->vsync_pll_lock, flags);
+	WRITE_ONCE(dsi->p26_shutdown_rails_off, true);
+	dsi->trig_loop_active = false;
+	dsi->vsync_timer_active = false;
+	dsi->te_probe_active = false;
+	WRITE_ONCE(dsi->p26_porch_timer_active, false);
+	dsi->p26_lprx_deferred_te = false;
+	dsi->p26_idle_wake_deferred = false;
+	WRITE_ONCE(dsi->next_vsync_target, 0);
+	WRITE_ONCE(dsi->last_gce_te_time, 0);
+	if (dsi->dsi_reg_accessible)
+		writel(readl(dsi->regs + DSI_INTEN) & ~TE_RDY_INT_FLAG,
+		       dsi->regs + DSI_INTEN);
+	spin_unlock_irqrestore(&dsi->vsync_pll_lock, flags);
 
 	hrtimer_cancel(&dsi->vsync_hrtimer);
+	hrtimer_cancel(&dsi->p26_porch_hrtimer);
+	cancel_delayed_work_sync(&dsi->p26_resync_work);
 	cancel_work_sync(&dsi->p26_pll_work);
-	mtk_output_dsi_disable(dsi, NULL, false, true);
+
+	crtc = dsi->encoder.crtc;
+	mtk_crtc = crtc ? to_mtk_crtc(crtc) :
+		   (dsi->is_slave && dsi->master_dsi ?
+		    dsi->master_dsi->ddp_comp.mtk_crtc :
+		    dsi->ddp_comp.mtk_crtc);
+	if (mtk_crtc && READ_ONCE(dsi->output_en))
+		mtk_drm_crtc_wait_blank(mtk_crtc);
+	if (mtk_crtc)
+		DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);
+	mtk_output_dsi_disable(dsi, NULL, true, false);
+	if (mtk_crtc)
+		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
+
+	hrtimer_cancel(&dsi->vsync_hrtimer);
+	hrtimer_cancel(&dsi->p26_porch_hrtimer);
+	cancel_delayed_work_sync(&dsi->p26_resync_work);
+	cancel_work_sync(&dsi->p26_pll_work);
 	component_del(&pdev->dev, &mtk_dsi_component_ops);
 
 	mtk_ddp_comp_pm_disable(&dsi->ddp_comp);
@@ -12944,8 +14638,9 @@ int fbconfig_get_esd_check_test(struct drm_crtc *crtc,
 
 	mtk_crtc_hw_block_ready(crtc);
 	if (mtk_crtc_is_frame_trigger_mode(crtc)) {
-
 		struct cmdq_pkt *cmdq_handle;
+		bool tracked;
+		int flush_ret;
 
 		mtk_crtc_pkt_create(&cmdq_handle, &mtk_crtc->base,
 				mtk_crtc->gce_obj.client[CLIENT_CFG]);
@@ -12957,7 +14652,10 @@ int fbconfig_get_esd_check_test(struct drm_crtc *crtc,
 		cmdq_pkt_set_event(cmdq_handle,
 				mtk_crtc->gce_obj.event[EVENT_ESD_EOF]);
 
-		cmdq_pkt_flush(cmdq_handle);
+		tracked = mtk_crtc_p26_track_dirty_begin(mtk_crtc);
+		flush_ret = cmdq_pkt_flush(cmdq_handle);
+		mtk_crtc_p26_track_dirty_end(mtk_crtc, tracked,
+					     flush_ret >= 0);
 		cmdq_pkt_destroy(cmdq_handle);
 	}
 

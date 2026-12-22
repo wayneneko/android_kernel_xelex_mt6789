@@ -191,6 +191,27 @@ struct mtk_drm_private {
 	unsigned int seg_id;
 };
 
+static inline void mtk_drm_advance_rel_present(struct mtk_drm_private *priv,
+					       unsigned int idx,
+					       unsigned int fence_idx)
+{
+	unsigned int cur;
+
+	if (!priv || idx >= MAX_CRTC ||
+	    fence_idx == 0 || fence_idx == (unsigned int)-1)
+		return;
+
+	cur = (unsigned int)atomic_read(&priv->crtc_rel_present[idx]);
+	while ((s32)(fence_idx - cur) > 0) {
+		unsigned int prev = (unsigned int)atomic_cmpxchg(
+			&priv->crtc_rel_present[idx], (int)cur, (int)fence_idx);
+
+		if (prev == cur)
+			break;
+		cur = prev;
+	}
+}
+
 struct mtk_drm_property {
 	int flags;
 	char *name;

@@ -413,9 +413,9 @@ static struct mtk_panel_params ext_params = {
 		.clk_hs_prpr = 0x2a,
 	},
 	.dyn = {
-		.switch_en = 1,
-		.pll_clk = PLL_CLK_SLOPE_MATCH,
-		.data_rate = PLL_CLK_SLOPE_MATCH * 2,
+		.switch_en = 0,
+		.pll_clk = PLL_CLK,
+		.data_rate = PLL_CLK * 2,
 	},
 	//.cmd_null_pkt_en = 1,
     //.cmd_null_pkt_len = 200,
