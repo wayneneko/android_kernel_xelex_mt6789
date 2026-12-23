@@ -129,6 +129,7 @@
 
 #define SYNAPTICS_SWIPE_BUFFER_EVENT_COUNT             (20)
 #define SYNAPTICS_SWIPE_BUFFER_EVENT_SIZE               (4)
+#define SYNAPTICS_F12_CTRL18_MAX_LEN                   (32)
 
 enum exp_fn {
 	RMI_DEV = 0,
@@ -410,6 +411,11 @@ struct synaptics_rmi4_data {
 	unsigned short ctrl_28_address;
 	bool f12_ctrl18_valid;
 	unsigned short f12_ctrl18_addr;
+	bool f12_orig_ctrl18_valid;
+	bool f12_ctrl18_modified;
+	unsigned char f12_ctrl18_size;
+	unsigned char f12_ctrl18_roi_offset;
+	unsigned char orig_ctrl18[SYNAPTICS_F12_CTRL18_MAX_LEN];
 	bool f12_ctrl20_valid;
 	unsigned short f12_ctrl20_addr;
 	bool f12_ctrl27_valid;

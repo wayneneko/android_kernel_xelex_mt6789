@@ -175,7 +175,44 @@ MODULE_PARM_DESC(one_euro_deadzone,
 #define BB10_LPWG_FAST_COMMIT_VEL_DIST_PCT	18
 #define BB10_LPWG_FAST_COMMIT_MIN_STEP_DY	22
 #define BB10_LPWG_FAST_COMMIT_MAX_REVERSAL_PX	40
+#define BB10_LPWG_WAKE_MIN_PTS			2
+#define BB10_LPWG_WAKE_MIN_DY_PCT		8
+#define BB10_LPWG_HW_ROI_X_MARGIN_PCT		5
+#define BB10_LPWG_HW_ROI_MIN_WIDTH_PX		120
+#define BB10_LPWG_HW_ROI_MIN_HEIGHT_PX		360
+#define BB10_LPWG_HW_ROI_FAST_COMMIT_PAD_PX	32
+#define BB10_F12_CTRL18_ROI_SIG_LEN		10
 
+/*
+ * BB10 OEM hardware LPWG wake hotzone tuning (P26 1440x1440 S3320T).
+ *
+ * Layer 1 (chip F12_CTRL18 ROI): narrows hardware detection to the center X
+ * band (with a thumb-arc drift margin) and lower-screen Y band (coupled with
+ * lpwg_start_y_pct and BB10_LPWG_FAST_COMMIT_DIST_PCT so fast-commit strokes
+ * are never starved), eliminating off-zone IRQs and AP wakeups inside S3320T.
+ *
+ * Layer 2 (kernel Page4 F51[0x06] trajectory gate): validates touchdown
+ * start_x (middle ~25% width), start_y (bottom edge >= 88% height, ~9.7 mm),
+ * and upward dominance before emitting KEY_BB10_SWIPE_WAKE (297).
+ */
+static int lpwg_x_width_pct = 25;
+static int lpwg_start_y_pct = 88;
+static int lpwg_hw_roi_y_min_pct = 58;
+
+module_param(lpwg_x_width_pct, int, 0644);
+MODULE_PARM_DESC(lpwg_x_width_pct,
+	"BB10 LPWG centered X start-zone width percentage [10..80]. Default: 25");
+
+module_param(lpwg_start_y_pct, int, 0644);
+MODULE_PARM_DESC(lpwg_start_y_pct,
+	"BB10 LPWG minimum start Y percentage [50..96] (bottom edge = 100). Default: 88");
+
+module_param(lpwg_hw_roi_y_min_pct, int, 0644);
+MODULE_PARM_DESC(lpwg_hw_roi_y_min_pct,
+	"BB10 LPWG hardware F12_CTRL18 ROI Y-min percentage [50..65] (auto-clamped for fast-commit headroom). Default: 58");
+
+static int synaptics_rmi4_f12_restore_ctrl18(
+		struct synaptics_rmi4_data *rmi4_data);
 static int synaptics_rmi4_f12_restore_ctrl20(
 		struct synaptics_rmi4_data *rmi4_data);
 static int synaptics_rmi4_f12_set_enables(struct synaptics_rmi4_data *rmi4_data,
@@ -1296,16 +1333,51 @@ static void synaptics_rmi4_update_lpwg_traj_point_locked(
 	synaptics_rmi4_eval_fast_commit_locked(rmi4_data);
 }
 
-static void synaptics_rmi4_update_lpwg_traj_from_f51_locked(
-		struct synaptics_rmi4_data *rmi4_data,
-		const unsigned char *p4_06)
-{
+struct bb10_lpwg_f51_traj {
 	int xs[SYNAPTICS_SWIPE_BUFFER_EVENT_COUNT];
 	int ys[SYNAPTICS_SWIPE_BUFFER_EVENT_COUNT];
-	bool had_valid = rmi4_data->lpwg_traj_valid;
-	int prev_last_y = rmi4_data->lpwg_traj_last_y;
-	int count = 0;
+	int count;
+	int start_x;
+	int start_y;
+	int last_x;
+	int last_y;
+	int net_dy;
+	int abs_dx;
+};
+
+static void synaptics_rmi4_get_lpwg_start_bounds(
+		const struct synaptics_rmi4_data *rmi4_data,
+		int *x_min_out, int *x_max_out, int *y_start_min_out)
+{
+	int x_width_pct = clamp(READ_ONCE(lpwg_x_width_pct), 10, 80);
+	int start_y_pct = clamp(READ_ONCE(lpwg_start_y_pct), 50, 96);
+	int max_x = rmi4_data->sensor_max_x;
+	int max_y = rmi4_data->sensor_max_y;
+	int center_x = max_x / 2;
+	int half_span = (max_x * x_width_pct) / 200;
+
+	if (x_min_out)
+		*x_min_out = max(0, center_x - half_span);
+	if (x_max_out)
+		*x_max_out = min(max_x, center_x + half_span);
+	if (y_start_min_out)
+		*y_start_min_out = (max_y * start_y_pct) / 100;
+}
+
+static void synaptics_rmi4_parse_lpwg_f51(
+		const struct synaptics_rmi4_data *rmi4_data,
+		const unsigned char *p4_06,
+		struct bb10_lpwg_f51_traj *traj)
+{
+	const struct synaptics_dsx_board_data *bdata =
+			rmi4_data->hw_if ? rmi4_data->hw_if->board_data : NULL;
+	int raw_max_x = (bdata && bdata->swap_axes) ?
+			rmi4_data->sensor_max_y : rmi4_data->sensor_max_x;
+	int raw_max_y = (bdata && bdata->swap_axes) ?
+			rmi4_data->sensor_max_x : rmi4_data->sensor_max_y;
 	int i;
+
+	memset(traj, 0, sizeof(*traj));
 
 	for (i = 0; i < SYNAPTICS_SWIPE_BUFFER_EVENT_COUNT; i++) {
 		int px = p4_06[i * 4] | (p4_06[i * 4 + 1] << 8);
@@ -1313,6 +1385,15 @@ static void synaptics_rmi4_update_lpwg_traj_from_f51_locked(
 
 		if (px == 0 && py == 0)
 			break;
+		/*
+		 * S3320T F12_CTRL18 Ymax is 1440 while F12_CTRL8 max_y is 1439;
+		 * clamp 1-px bezel-inclusive boundary coordinates before
+		 * axis transform so bottom-edge touchdowns are never truncated.
+		 */
+		if (raw_max_x > 0 && px == raw_max_x + 1)
+			px = raw_max_x;
+		if (raw_max_y > 0 && py == raw_max_y + 1)
+			py = raw_max_y;
 		synaptics_rmi4_transform_xy(rmi4_data, &px, &py);
 		if (px < 0 || py < 0 ||
 				(rmi4_data->sensor_max_x > 0 &&
@@ -1320,42 +1401,122 @@ static void synaptics_rmi4_update_lpwg_traj_from_f51_locked(
 				(rmi4_data->sensor_max_y > 0 &&
 				 py > rmi4_data->sensor_max_y))
 			break;
-		xs[count] = px;
-		ys[count] = py;
-		count++;
+		traj->xs[traj->count] = px;
+		traj->ys[traj->count] = py;
+		traj->count++;
 	}
+
+	if (traj->count > 0) {
+		traj->start_x = traj->xs[0];
+		traj->start_y = traj->ys[0];
+		traj->last_x = traj->xs[traj->count - 1];
+		traj->last_y = traj->ys[traj->count - 1];
+		traj->net_dy = traj->start_y - traj->last_y;
+		traj->abs_dx = abs(traj->last_x - traj->start_x);
+	}
+}
+
+static bool synaptics_rmi4_lpwg_wake_traj_allowed(
+		const struct synaptics_rmi4_data *rmi4_data,
+		const struct bb10_lpwg_f51_traj *traj,
+		int *x_min_out, int *x_max_out, int *y_start_min_out,
+		const char **reason_out)
+{
+	int x_min = 0;
+	int x_max = 0;
+	int y_start_min = 0;
+	int min_dy = 0;
+
+	synaptics_rmi4_get_lpwg_start_bounds(rmi4_data,
+			&x_min, &x_max, &y_start_min);
+	if (x_min_out)
+		*x_min_out = x_min;
+	if (x_max_out)
+		*x_max_out = x_max;
+	if (y_start_min_out)
+		*y_start_min_out = y_start_min;
+
+	if (traj->count < BB10_LPWG_WAKE_MIN_PTS) {
+		if (reason_out)
+			*reason_out = "too_few_pts";
+		return false;
+	}
+
+	if (rmi4_data->sensor_max_x > 0 &&
+			(traj->start_x < x_min || traj->start_x > x_max)) {
+		if (reason_out)
+			*reason_out = "x_out_of_zone";
+		return false;
+	}
+
+	if (rmi4_data->sensor_max_y > 0) {
+		if (traj->start_y < y_start_min) {
+			if (reason_out)
+				*reason_out = "y_not_bottom";
+			return false;
+		}
+		min_dy = (rmi4_data->sensor_max_y *
+				BB10_LPWG_WAKE_MIN_DY_PCT) / 100;
+		if (traj->net_dy < min_dy) {
+			if (reason_out)
+				*reason_out = "dy_too_short";
+			return false;
+		}
+	} else if (traj->net_dy <= 0) {
+		if (reason_out)
+			*reason_out = "dy_too_short";
+		return false;
+	}
+
+	if (traj->net_dy < traj->abs_dx) {
+		if (reason_out)
+			*reason_out = "not_upward";
+		return false;
+	}
+
+	return true;
+}
+
+static void synaptics_rmi4_apply_lpwg_traj_locked(
+		struct synaptics_rmi4_data *rmi4_data,
+		const struct bb10_lpwg_f51_traj *traj)
+{
+	bool had_valid = rmi4_data->lpwg_traj_valid;
+	int prev_last_y = rmi4_data->lpwg_traj_last_y;
+	int count = traj->count;
+	int i;
 
 	if (count == 0)
 		return;
 
 	if (!rmi4_data->lpwg_traj_valid) {
 		rmi4_data->lpwg_traj_valid = true;
-		rmi4_data->lpwg_traj_start_x = xs[0];
-		rmi4_data->lpwg_traj_start_y = ys[0];
-		rmi4_data->lpwg_traj_min_y = ys[0];
+		rmi4_data->lpwg_traj_start_x = traj->xs[0];
+		rmi4_data->lpwg_traj_start_y = traj->ys[0];
+		rmi4_data->lpwg_traj_min_y = traj->ys[0];
 		rmi4_data->lpwg_traj_peak_dy = 0;
 	}
 
 	for (i = 0; i < count; i++) {
-		int dy = rmi4_data->lpwg_traj_start_y - ys[i];
+		int dy = rmi4_data->lpwg_traj_start_y - traj->ys[i];
 
-		if (ys[i] < rmi4_data->lpwg_traj_min_y)
-			rmi4_data->lpwg_traj_min_y = ys[i];
+		if (traj->ys[i] < rmi4_data->lpwg_traj_min_y)
+			rmi4_data->lpwg_traj_min_y = traj->ys[i];
 		if (dy > rmi4_data->lpwg_traj_peak_dy)
 			rmi4_data->lpwg_traj_peak_dy = dy;
 	}
 
-	rmi4_data->lpwg_traj_last_x = xs[count - 1];
-	rmi4_data->lpwg_traj_last_y = ys[count - 1];
+	rmi4_data->lpwg_traj_last_x = traj->xs[count - 1];
+	rmi4_data->lpwg_traj_last_y = traj->ys[count - 1];
 	rmi4_data->lpwg_traj_pts = (unsigned int)count;
 
 	if (count >= 3)
 		rmi4_data->lpwg_traj_last_step_dy =
-				(ys[count - 3] - ys[count - 1]) / 2;
+				(traj->ys[count - 3] - traj->ys[count - 1]) / 2;
 	else if (count == 2)
-		rmi4_data->lpwg_traj_last_step_dy = ys[0] - ys[1];
+		rmi4_data->lpwg_traj_last_step_dy = traj->ys[0] - traj->ys[1];
 	else if (had_valid)
-		rmi4_data->lpwg_traj_last_step_dy = prev_last_y - ys[0];
+		rmi4_data->lpwg_traj_last_step_dy = prev_last_y - traj->ys[0];
 	else
 		rmi4_data->lpwg_traj_last_step_dy = 0;
 
@@ -1526,6 +1687,8 @@ static int synaptics_rmi4_apply_gesture_state(
 					synaptics_rmi4_f12_set_enables(
 							rmi4_data,
 							rmi4_data->ctrl_28_address);
+					synaptics_rmi4_f12_restore_ctrl18(
+							rmi4_data);
 					synaptics_rmi4_f12_restore_ctrl20(
 							rmi4_data);
 					if (rmi4_data->f01_doze_valid &&
@@ -2421,6 +2584,7 @@ static int synaptics_rmi4_sensor_report(struct synaptics_rmi4_data *rmi4_data)
 			return 0;
 		}
 		if (r_d4 >= 0 && data4[0] == BB10_LPWG_GESTURE_SWIPE_UP) {
+			struct bb10_lpwg_f51_traj traj;
 			unsigned long now = jiffies;
 			bool cooldown_expired = !rmi4_data->gesture_wake_sent ||
 					time_after(now,
@@ -2428,8 +2592,63 @@ static int synaptics_rmi4_sensor_report(struct synaptics_rmi4_data *rmi4_data)
 						msecs_to_jiffies(
 							BB10_LPWG_WAKE_COOLDOWN_MS));
 
+			if (r_p6 >= 0)
+				synaptics_rmi4_parse_lpwg_f51(rmi4_data,
+						p4_06, &traj);
+			else
+				memset(&traj, 0, sizeof(traj));
+
 			if (cooldown_expired) {
+				const struct synaptics_dsx_board_data *bdata =
+						rmi4_data->hw_if->board_data;
+				const char *reject_reason = NULL;
+				int x_min = 0, x_max = 0, y_min = 0;
+
+				/*
+				 * Clear any expired previous wake/trajectory
+				 * state (e.g. after a Proximity-NEAR pocket
+				 * reject) so a subsequent Power-key wake
+				 * cannot inherit stale handoff/fast-commit.
+				 */
+				if (rmi4_data->gesture_wake_sent)
+					synaptics_rmi4_reset_lpwg_state_locked(
+							rmi4_data);
+
+				if (r_p6 < 0) {
+					dev_warn_ratelimited(dev,
+							"BB10 OEM LPWG swipe IRQ rejected (reason=f51_read_err ret=%d)\n",
+							r_p6);
+					mutex_unlock(&rmi4_data->rmi4_report_mutex);
+					if (gpio_get_value(bdata->irq_gpio) !=
+							bdata->irq_on_state)
+						pm_relax(dev);
+					return 0;
+				}
+				if (!synaptics_rmi4_lpwg_wake_traj_allowed(
+						rmi4_data, &traj,
+						&x_min, &x_max, &y_min,
+						&reject_reason)) {
+					dev_info_ratelimited(dev,
+							"BB10 OEM LPWG swipe IRQ rejected (reason=%s pts=%d start=%d,%d last=%d,%d net_dy=%d dx=%d zone=x[%d..%d] y>=%d)\n",
+							reject_reason,
+							traj.count,
+							traj.start_x,
+							traj.start_y,
+							traj.last_x,
+							traj.last_y,
+							traj.net_dy,
+							traj.abs_dx,
+							x_min, x_max, y_min);
+					mutex_unlock(&rmi4_data->rmi4_report_mutex);
+					if (gpio_get_value(bdata->irq_gpio) !=
+							bdata->irq_on_state)
+						pm_relax(dev);
+					return 0;
+				}
+
 				synaptics_rmi4_reset_lpwg_traj_locked(rmi4_data);
+				synaptics_rmi4_apply_lpwg_traj_locked(rmi4_data,
+						&traj);
 				rmi4_data->gesture_wake_sent = true;
 				rmi4_data->gesture_wake_jiffies = now;
 				rmi4_data->oem_lpwg_woke_by_gesture = true;
@@ -2440,14 +2659,16 @@ static int synaptics_rmi4_sensor_report(struct synaptics_rmi4_data *rmi4_data)
 				input_report_key(rmi4_data->input_dev,
 						KEY_BB10_SWIPE_WAKE, 0);
 				input_sync(rmi4_data->input_dev);
+			} else if (r_p6 >= 0) {
+				synaptics_rmi4_apply_lpwg_traj_locked(rmi4_data,
+						&traj);
 			}
-			if (r_p6 >= 0)
-				synaptics_rmi4_update_lpwg_traj_from_f51_locked(
-						rmi4_data, p4_06);
 			dev_info(dev,
-					"BB10 OEM LPWG swipe IRQ (wake=%d pts=%u y=%d->%d min_y=%d peak_dy=%d step=%d fast=%d)\n",
+					"BB10 OEM LPWG swipe IRQ (wake=%d pts=%u x=%d->%d y=%d->%d min_y=%d peak_dy=%d step=%d fast=%d)\n",
 					cooldown_expired ? 1 : 0,
 					rmi4_data->lpwg_traj_pts,
+					rmi4_data->lpwg_traj_start_x,
+					rmi4_data->lpwg_traj_last_x,
 					rmi4_data->lpwg_traj_start_y,
 					rmi4_data->lpwg_traj_last_y,
 					rmi4_data->lpwg_traj_min_y,
@@ -3151,6 +3372,192 @@ static int synaptics_rmi4_f11_init(struct synaptics_rmi4_data *rmi4_data,
 	return retval;
 }
 
+static int synaptics_rmi4_f12_restore_ctrl18(
+		struct synaptics_rmi4_data *rmi4_data)
+{
+	const struct synaptics_dsx_board_data *bdata =
+			rmi4_data->hw_if ? rmi4_data->hw_if->board_data : NULL;
+	int retval;
+
+	if (!bdata || bdata->touchpad || !rmi4_data->oem_tddi_lpwg ||
+			!rmi4_data->f12_ctrl18_valid ||
+			!rmi4_data->f12_orig_ctrl18_valid ||
+			!rmi4_data->f12_ctrl18_modified ||
+			!rmi4_data->f12_ctrl18_size)
+		return 0;
+
+	dev_dbg(rmi4_data->pdev->dev.parent,
+			"%s: Restoring F12_CTRL_18 (0x%04x, len=%u)\n",
+			__func__, rmi4_data->f12_ctrl18_addr,
+			rmi4_data->f12_ctrl18_size);
+	retval = synaptics_rmi4_reg_write(rmi4_data,
+			rmi4_data->f12_ctrl18_addr,
+			rmi4_data->orig_ctrl18,
+			rmi4_data->f12_ctrl18_size);
+	if (retval < 0)
+		return retval;
+
+	rmi4_data->f12_ctrl18_modified = false;
+	return 0;
+}
+
+static void synaptics_rmi4_f12_probe_ctrl18(
+		struct synaptics_rmi4_data *rmi4_data,
+		const struct synaptics_rmi4_fn *fhandler,
+		const struct synaptics_rmi4_f12_query_5 *query_5,
+		unsigned char size_of_query_5)
+{
+	static const unsigned char passport_nvm_roi_sig[BB10_F12_CTRL18_ROI_SIG_LEN] = {
+		0x1f, 0x01,	/* Xmin = 287 */
+		0xda, 0x02,	/* Ymin = 730 */
+		0x82, 0x04,	/* Xmax = 1154 */
+		0xa0, 0x05,	/* Ymax = 1440 */
+		0x05,		/* dist = 5 */
+		0x02,		/* spd = 2 */
+	};
+	const struct synaptics_dsx_board_data *bdata =
+			rmi4_data->hw_if ? rmi4_data->hw_if->board_data : NULL;
+	struct device *dev = rmi4_data->pdev->dev.parent;
+	unsigned char *q6_buf = NULL;
+	unsigned int q6_len;
+	unsigned int off = 0;
+	unsigned int reg;
+	unsigned int max_reg;
+	unsigned int ctrl8_size = 0;
+	unsigned int ctrl18_size = 0;
+	unsigned int ctrl20_size = 0;
+	unsigned int match_count = 0;
+	unsigned int match_off = 0;
+	unsigned int i;
+	int ret;
+
+	if (!bdata || bdata->touchpad || !rmi4_data->oem_tddi_lpwg ||
+			bdata->swap_axes || bdata->x_flip || bdata->y_flip)
+		return;
+
+	if (size_of_query_5 < 4 || !query_5->ctrl18_is_present ||
+			!query_5->size_of_query6)
+		return;
+
+	q6_len = query_5->size_of_query6;
+	q6_buf = kmalloc(q6_len, GFP_KERNEL);
+	if (!q6_buf)
+		return;
+
+	ret = synaptics_rmi4_reg_read(rmi4_data,
+			fhandler->full_addr.query_base + 6,
+			q6_buf, q6_len);
+	if (ret < 0) {
+		dev_warn(dev, "%s: Failed to read F12_QUERY6 (%d)\n",
+				__func__, ret);
+		goto out_free;
+	}
+
+	max_reg = (size_of_query_5 - 1) * 8;
+	for (reg = 0; reg < max_reg && reg <= 20; reg++) {
+		unsigned int reg_size;
+		unsigned char sub_byte;
+
+		if (!(query_5->data[1 + (reg / 8)] & (1U << (reg % 8))))
+			continue;
+
+		if (off >= q6_len) {
+			dev_warn(dev, "BB10 OEM LPWG: F12_QUERY6 truncated at reg %u (off=%u len=%u)\n",
+					reg, off, q6_len);
+			goto out_free;
+		}
+		reg_size = q6_buf[off++];
+		if (reg_size == 0) {
+			if (off + 2 > q6_len) {
+				dev_warn(dev, "BB10 OEM LPWG: F12_QUERY6 truncated 16-bit size at reg %u\n",
+						reg);
+				goto out_free;
+			}
+			reg_size = (unsigned int)q6_buf[off] |
+					((unsigned int)q6_buf[off + 1] << 8);
+			off += 2;
+		}
+		if (reg_size == 0) {
+			if (off + 4 > q6_len) {
+				dev_warn(dev, "BB10 OEM LPWG: F12_QUERY6 truncated 32-bit size at reg %u\n",
+						reg);
+				goto out_free;
+			}
+			reg_size = (unsigned int)q6_buf[off] |
+					((unsigned int)q6_buf[off + 1] << 8) |
+					((unsigned int)q6_buf[off + 2] << 16) |
+					((unsigned int)q6_buf[off + 3] << 24);
+			off += 4;
+		}
+
+		do {
+			if (off >= q6_len) {
+				dev_warn(dev, "BB10 OEM LPWG: F12_QUERY6 truncated subpacket at reg %u\n",
+						reg);
+				goto out_free;
+			}
+			sub_byte = q6_buf[off++];
+		} while (sub_byte & 0x80);
+
+		if (reg == 8)
+			ctrl8_size = reg_size;
+		else if (reg == 18)
+			ctrl18_size = reg_size;
+		else if (reg == 20)
+			ctrl20_size = reg_size;
+	}
+
+	if (ctrl8_size < sizeof(struct synaptics_rmi4_f12_ctrl_8) ||
+			ctrl8_size > 24 ||
+			(query_5->ctrl20_is_present &&
+			 (ctrl20_size < 3 || ctrl20_size > 8)) ||
+			ctrl18_size < BB10_F12_CTRL18_ROI_SIG_LEN ||
+			ctrl18_size > SYNAPTICS_F12_CTRL18_MAX_LEN) {
+		dev_info(dev,
+				"BB10 OEM LPWG: F12_QUERY6 sizes unexpected (c8=%u c18=%u c20=%u), skipping HW CTRL18 ROI\n",
+				ctrl8_size, ctrl18_size, ctrl20_size);
+		goto out_free;
+	}
+
+	ret = synaptics_rmi4_reg_read(rmi4_data,
+			rmi4_data->f12_ctrl18_addr,
+			rmi4_data->orig_ctrl18,
+			ctrl18_size);
+	if (ret < 0) {
+		dev_warn(dev, "%s: Failed to read F12_CTRL18 (%d)\n",
+				__func__, ret);
+		goto out_free;
+	}
+
+	for (i = 0; i <= ctrl18_size - BB10_F12_CTRL18_ROI_SIG_LEN; i++) {
+		if (!memcmp(&rmi4_data->orig_ctrl18[i], passport_nvm_roi_sig,
+				BB10_F12_CTRL18_ROI_SIG_LEN)) {
+			match_count++;
+			match_off = i;
+		}
+	}
+
+	if (match_count != 1) {
+		dev_info(dev,
+				"BB10 OEM LPWG: F12_CTRL18 OEM ROI signature not matched (size=%u matches=%u), using kernel F51 gate only\n",
+				ctrl18_size, match_count);
+		goto out_free;
+	}
+
+	rmi4_data->f12_ctrl18_size = (unsigned char)ctrl18_size;
+	rmi4_data->f12_ctrl18_roi_offset = (unsigned char)match_off;
+	rmi4_data->f12_orig_ctrl18_valid = true;
+	rmi4_data->f12_ctrl18_modified = false;
+	dev_info(dev,
+			"BB10 OEM LPWG: F12_CTRL18 verified (addr=0x%04x size=%u roi_off=%u)\n",
+			rmi4_data->f12_ctrl18_addr,
+			rmi4_data->f12_ctrl18_size,
+			rmi4_data->f12_ctrl18_roi_offset);
+
+out_free:
+	kfree(q6_buf);
+}
+
 static int synaptics_rmi4_f12_restore_ctrl20(
 		struct synaptics_rmi4_data *rmi4_data)
 {
@@ -3448,6 +3855,8 @@ static int synaptics_rmi4_f12_init(struct synaptics_rmi4_data *rmi4_data,
 		rmi4_data->f12_ctrl18_addr =
 				fhandler->full_addr.ctrl_base + ctrl_18_offset;
 		rmi4_data->f12_ctrl18_valid = true;
+		synaptics_rmi4_f12_probe_ctrl18(rmi4_data, fhandler,
+				&query_5, size_of_query_5);
 	}
 
 	rmi4_data->f12_wakeup_gesture = query_5.ctrl27_is_present;
@@ -3660,6 +4069,10 @@ static int synaptics_rmi4_query_device(struct synaptics_rmi4_data *rmi4_data)
 	rmi4_data->f01_doze_valid = false;
 	rmi4_data->f01_has_adj_doze = false;
 	rmi4_data->f12_ctrl18_valid = false;
+	rmi4_data->f12_orig_ctrl18_valid = false;
+	rmi4_data->f12_ctrl18_modified = false;
+	rmi4_data->f12_ctrl18_size = 0;
+	rmi4_data->f12_ctrl18_roi_offset = 0;
 	rmi4_data->f12_ctrl20_valid = false;
 	rmi4_data->f12_ctrl27_valid = false;
 	rmi4_data->f12_orig_ctrl27_valid = false;
@@ -3672,6 +4085,10 @@ rescan_pdt:
 	was_in_bl_mode = false;
 	intr_count = 0;
 	rmi4_data->f12_ctrl18_valid = false;
+	rmi4_data->f12_orig_ctrl18_valid = false;
+	rmi4_data->f12_ctrl18_modified = false;
+	rmi4_data->f12_ctrl18_size = 0;
+	rmi4_data->f12_ctrl18_roi_offset = 0;
 	rmi4_data->f12_ctrl20_valid = false;
 	rmi4_data->f12_ctrl27_valid = false;
 	rmi4_data->f12_orig_ctrl27_valid = false;
@@ -4284,6 +4701,10 @@ static int synaptics_rmi4_reinit_device_locked(
 	if (!list_empty(&rmi->support_fn_list)) {
 		list_for_each_entry(fhandler, &rmi->support_fn_list, link) {
 			if (fhandler->fn_number == SYNAPTICS_RMI4_F12) {
+				retval = synaptics_rmi4_f12_restore_ctrl18(
+						rmi4_data);
+				if (retval < 0)
+					goto exit;
 				retval = synaptics_rmi4_f12_restore_ctrl20(
 						rmi4_data);
 				if (retval < 0)
@@ -4371,6 +4792,10 @@ static int synaptics_rmi4_reset_device(struct synaptics_rmi4_data *rmi4_data)
 	rmi4_data->f01_doze_valid = false;
 	rmi4_data->f01_has_adj_doze = false;
 	rmi4_data->f12_ctrl18_valid = false;
+	rmi4_data->f12_orig_ctrl18_valid = false;
+	rmi4_data->f12_ctrl18_modified = false;
+	rmi4_data->f12_ctrl18_size = 0;
+	rmi4_data->f12_ctrl18_roi_offset = 0;
 	rmi4_data->f12_ctrl20_valid = false;
 	rmi4_data->f12_ctrl27_valid = false;
 	rmi4_data->f12_orig_ctrl27_valid = false;
@@ -5097,6 +5522,8 @@ static int synaptics_rmi4_arm_oem_lpwg_locked(
 	unsigned char ctrl20[3] = { 0 };
 	unsigned char p4_56 = 0;
 	unsigned char dummy = 0;
+	unsigned short hw_x_min = 0, hw_y_min = 0, hw_x_max = 0, hw_y_max = 0;
+	bool ctrl18_applied = false;
 	bool reset_asserted = false;
 	int ret = 0;
 
@@ -5156,6 +5583,7 @@ static int synaptics_rmi4_arm_oem_lpwg_locked(
 		reset_asserted = false;
 	}
 	msleep(63);
+	rmi4_data->f12_ctrl18_modified = false;
 
 	rmi4_data->current_page = MASK_8BIT;
 	ret = synaptics_oem_probe_i2c_once(rmi4_data,
@@ -5182,9 +5610,77 @@ static int synaptics_rmi4_arm_oem_lpwg_locked(
 		goto err_rollback_sleep;
 
 	/*
-	 * Program Passport OEM hardware LPWG registers; retain firmware NVM
-	 * F12_CTRL18 (1440x1440 bezel ROI) and F12_CTRL27 (0x07 swipe-up).
+	 * Program Passport OEM hardware LPWG registers. When F12_CTRL18 layout
+	 * was verified against F12_QUERY6 + OEM NVM signature at init, tighten
+	 * the hardware detection ROI (strictly inside OEM NVM bounds) before
+	 * enabling LPWG so off-zone touches never wake the AP; retain OEM
+	 * dist/spd bytes and F12_CTRL27 (0x07 swipe-up).
 	 */
+	if (rmi4_data->f12_ctrl18_valid && rmi4_data->f12_orig_ctrl18_valid &&
+			rmi4_data->f12_ctrl18_size <=
+				SYNAPTICS_F12_CTRL18_MAX_LEN &&
+			rmi4_data->f12_ctrl18_size >=
+				rmi4_data->f12_ctrl18_roi_offset +
+				BB10_F12_CTRL18_ROI_SIG_LEN &&
+			rmi4_data->sensor_max_x > 0 &&
+			rmi4_data->sensor_max_y > 0) {
+		unsigned char ctrl18[SYNAPTICS_F12_CTRL18_MAX_LEN];
+		unsigned char roi_off = rmi4_data->f12_ctrl18_roi_offset;
+		unsigned short orig_x_min, orig_y_min, orig_x_max, orig_y_max;
+		int start_x_min = 0, start_x_max = 0, y_start_min = 0;
+		int hw_y_min_pct = clamp(READ_ONCE(lpwg_hw_roi_y_min_pct),
+				50, 65);
+		int x_margin = (rmi4_data->sensor_max_x *
+				BB10_LPWG_HW_ROI_X_MARGIN_PCT) / 100;
+		int fast_commit_dy = (rmi4_data->sensor_max_y *
+				BB10_LPWG_FAST_COMMIT_DIST_PCT) / 100;
+		int min_headroom = max_t(int, BB10_LPWG_HW_ROI_MIN_HEIGHT_PX,
+				fast_commit_dy +
+				BB10_LPWG_HW_ROI_FAST_COMMIT_PAD_PX);
+		int max_y0;
+		int x0, x1, y0, y1;
+
+		memcpy(ctrl18, rmi4_data->orig_ctrl18,
+				rmi4_data->f12_ctrl18_size);
+		batohs(&orig_x_min, &ctrl18[roi_off + 0]);
+		batohs(&orig_y_min, &ctrl18[roi_off + 2]);
+		batohs(&orig_x_max, &ctrl18[roi_off + 4]);
+		batohs(&orig_y_max, &ctrl18[roi_off + 6]);
+
+		synaptics_rmi4_get_lpwg_start_bounds(rmi4_data,
+				&start_x_min, &start_x_max, &y_start_min);
+		x0 = clamp_t(int, start_x_min - x_margin,
+				orig_x_min, orig_x_max);
+		x1 = clamp_t(int, start_x_max + x_margin,
+				orig_x_min, orig_x_max);
+		y1 = orig_y_max;
+		max_y0 = max_t(int, orig_y_min,
+				min_t(int, y1 - min_headroom,
+					y_start_min - min_headroom));
+		y0 = clamp_t(int,
+				(rmi4_data->sensor_max_y * hw_y_min_pct) / 100,
+				orig_y_min, max_y0);
+
+		if (x1 - x0 >= BB10_LPWG_HW_ROI_MIN_WIDTH_PX &&
+				y1 - y0 >= BB10_LPWG_HW_ROI_MIN_HEIGHT_PX) {
+			hw_x_min = (unsigned short)x0;
+			hw_y_min = (unsigned short)y0;
+			hw_x_max = (unsigned short)x1;
+			hw_y_max = (unsigned short)y1;
+			hstoba(&ctrl18[roi_off + 0], hw_x_min);
+			hstoba(&ctrl18[roi_off + 2], hw_y_min);
+			hstoba(&ctrl18[roi_off + 4], hw_x_max);
+			hstoba(&ctrl18[roi_off + 6], hw_y_max);
+			ret = synaptics_rmi4_reg_write(rmi4_data,
+					rmi4_data->f12_ctrl18_addr,
+					ctrl18, rmi4_data->f12_ctrl18_size);
+			if (ret < 0)
+				goto err_rollback_sleep;
+			rmi4_data->f12_ctrl18_modified = true;
+			ctrl18_applied = true;
+		}
+	}
+
 	if (rmi4_data->f01_doze_valid && rmi4_data->f01_has_adj_doze) {
 		unsigned char snooze = BB10_LPWG_F01_SNOOZE_INTERVAL;
 
@@ -5244,11 +5740,20 @@ static int synaptics_rmi4_arm_oem_lpwg_locked(
 
 	rmi4_data->sensor_sleep = false;
 	smp_store_release(&rmi4_data->oem_lpwg_arming, false);
-	dev_info(dev,
-			"BB10 OEM LPWG armed (f01_d0=0x%02x p4_56=0x%02x irq_wake=%d gpio9=%d)\n",
-			f01_d0, p4_56,
-			rmi4_data->irq_wake_enabled ? 1 : 0,
-			gpio_get_value(bdata->irq_gpio));
+	if (ctrl18_applied) {
+		dev_info(dev,
+				"BB10 OEM LPWG armed (f01_d0=0x%02x p4_56=0x%02x irq_wake=%d gpio9=%d c18=x[%u..%u] y[%u..%u])\n",
+				f01_d0, p4_56,
+				rmi4_data->irq_wake_enabled ? 1 : 0,
+				gpio_get_value(bdata->irq_gpio),
+				hw_x_min, hw_x_max, hw_y_min, hw_y_max);
+	} else {
+		dev_info(dev,
+				"BB10 OEM LPWG armed (f01_d0=0x%02x p4_56=0x%02x irq_wake=%d gpio9=%d c18=nvm)\n",
+				f01_d0, p4_56,
+				rmi4_data->irq_wake_enabled ? 1 : 0,
+				gpio_get_value(bdata->irq_gpio));
+	}
 	return 0;
 
 err_rollback_armed:
@@ -5260,11 +5765,13 @@ err_rollback_armed:
 	synaptics_rmi4_irq_enable(rmi4_data, false, false);
 	cancel_work_sync(&rmi4_data->irq_work);
 err_rollback_sleep:
+	synaptics_rmi4_f12_restore_ctrl18(rmi4_data);
 	synaptics_rmi4_sensor_sleep(rmi4_data);
 err_rollback_low:
 	if (reset_asserted && bdata->reset_gpio >= 0)
 		gpio_set_value(bdata->reset_gpio, !bdata->reset_on_state);
-	synaptics_rmi4_panel_oem_reset(MTK_PANEL_OEM_RST_LOW);
+	if (synaptics_rmi4_panel_oem_reset(MTK_PANEL_OEM_RST_LOW) == 0)
+		rmi4_data->f12_ctrl18_modified = false;
 err_rollback_reg:
 	smp_store_release(&rmi4_data->oem_lpwg_arming, false);
 	if (rmi4_data->pwr_reg && !rmi4_data->pwr_reg_disabled) {
@@ -5312,6 +5819,7 @@ static int synaptics_rmi4_hard_clear_lpwg_locked(
 	if (bdata->reset_gpio >= 0)
 		gpio_set_value(bdata->reset_gpio, !bdata->reset_on_state);
 	synaptics_rmi4_invalidate_page(rmi4_data);
+	rmi4_data->f12_ctrl18_modified = false;
 	if (release_full)
 		ret = synaptics_rmi4_panel_oem_reset(
 				MTK_PANEL_OEM_RST_RELEASE_FULL);
@@ -5511,6 +6019,11 @@ static int synaptics_rmi4_suspend(struct device *dev)
 			system_state == SYSTEM_RUNNING &&
 			synaptics_rmi4_supports_f12_dt2w(rmi4_data) &&
 			READ_ONCE(rmi4_data->wakeup_gesture_en);
+
+	if (rmi4_data->f12_ctrl18_modified && !rmi4_data->pwr_reg_disabled) {
+		if (synaptics_rmi4_f12_restore_ctrl18(rmi4_data) < 0)
+			dev_warn(dev, "BB10 OEM LPWG: failed to restore F12_CTRL18 on suspend\n");
+	}
 
 	if (rmi4_data->oem_lpwg_exited_early && !want_oem_lpwg) {
 		synaptics_rmi4_f12_set_enables(rmi4_data,
@@ -5907,17 +6420,25 @@ static int synaptics_rmi4_resume(struct device *dev)
 	rmi4_data->current_page = MASK_8BIT;
 	if (rmi4_data->oem_lpwg_exited_early ||
 			READ_ONCE(rmi4_data->oem_lpwg_armed) ||
-			rmi4_data->lp_gesture_active) {
-		synaptics_rmi4_f12_set_enables(rmi4_data,
-				rmi4_data->ctrl_28_address);
-		synaptics_rmi4_f12_restore_ctrl20(rmi4_data);
-		if (rmi4_data->f01_doze_valid && rmi4_data->f01_has_adj_doze) {
-			synaptics_rmi4_reg_write(rmi4_data,
-					rmi4_data->f01_doze_interval_addr,
-					&rmi4_data->orig_doze_interval,
-					sizeof(rmi4_data->orig_doze_interval));
+			rmi4_data->lp_gesture_active ||
+			rmi4_data->f12_ctrl18_modified) {
+		if (rmi4_data->oem_lpwg_exited_early ||
+				READ_ONCE(rmi4_data->oem_lpwg_armed) ||
+				rmi4_data->lp_gesture_active) {
+			synaptics_rmi4_f12_set_enables(rmi4_data,
+					rmi4_data->ctrl_28_address);
+			synaptics_rmi4_f12_restore_ctrl20(rmi4_data);
+			if (rmi4_data->f01_doze_valid &&
+					rmi4_data->f01_has_adj_doze) {
+				synaptics_rmi4_reg_write(rmi4_data,
+						rmi4_data->f01_doze_interval_addr,
+						&rmi4_data->orig_doze_interval,
+						sizeof(rmi4_data->orig_doze_interval));
+			}
+			rmi4_data->oem_lpwg_exited_early = false;
 		}
-		rmi4_data->oem_lpwg_exited_early = false;
+		if (synaptics_rmi4_f12_restore_ctrl18(rmi4_data) < 0)
+			dev_warn(dev, "BB10 OEM LPWG: failed to restore F12_CTRL18 on resume\n");
 	}
 	rmi4_data->oem_lpwg_pending = false;
 	WRITE_ONCE(rmi4_data->oem_lpwg_armed, false);
@@ -6066,6 +6587,7 @@ static int synaptics_rmi4_panel_power_cb(void *ctx,
 			gpio_set_value(bdata->reset_gpio,
 					bdata->reset_on_state);
 		synaptics_rmi4_invalidate_page(rmi4_data);
+		rmi4_data->f12_ctrl18_modified = false;
 		rmi4_data->sensor_sleep = false;
 		if (!rmi4_data->panel_cold_powered_down)
 			rmi4_data->panel_cold_rail_on = true;
@@ -6301,6 +6823,7 @@ static void synaptics_rmi4_prepare_shutdown(
 			exit_ret = synaptics_rmi4_exit_oem_lpwg_locked(rmi4_data,
 					&p4_56_init, &p4_56, &polls, 125, true);
 			if (exit_ret == 0) {
+				synaptics_rmi4_f12_restore_ctrl18(rmi4_data);
 				if (rmi4_data->f01_doze_valid &&
 						rmi4_data->f01_has_adj_doze) {
 					synaptics_rmi4_reg_write(rmi4_data,
